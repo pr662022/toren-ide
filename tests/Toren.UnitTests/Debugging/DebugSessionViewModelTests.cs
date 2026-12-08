@@ -119,6 +119,27 @@ public sealed class DebugSessionViewModelTests
         });
     }
 
+    [Test]
+    public async Task HitCountIsForwardedAndInvalidHitCountIsRejected()
+    {
+        var session = new StubSession();
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+
+        var rejected = await viewModel.AddBreakpointAsync("/workspace/Program.cs", 12, hitCondition: "sometimes");
+        var added = await viewModel.AddBreakpointAsync("/workspace/Program.cs", 12, hitCondition: ">= 3");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(rejected, Is.False);
+            Assert.That(added, Is.True);
+            Assert.That(session.RequestedBreakpoints, Has.Count.EqualTo(1));
+            Assert.That(session.RequestedBreakpoints[0].HitCondition, Is.EqualTo(">= 3"));
+            Assert.That(viewModel.Breakpoints[0].HitConditionText, Is.EqualTo("Hit count: >= 3"));
+        });
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(

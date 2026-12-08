@@ -37,6 +37,9 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     [ObservableProperty]
     private string _breakpointCondition = string.Empty;
 
+    [ObservableProperty]
+    private string _breakpointHitCondition = string.Empty;
+
     public ObservableCollection<DebugStackFrame> StackFrames { get; } = new();
 
     public ObservableCollection<DebugLocalItemViewModel> Locals { get; } = new();
@@ -291,14 +294,23 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         OnPropertyChanged(nameof(HasConsoleLines));
     }
 
-    public async Task AddBreakpointAsync(
+    /// <returns>False when the hit condition is invalid; <see cref="StatusText"/> then explains why.</returns>
+    public async Task<bool> AddBreakpointAsync(
         string sourcePath,
         int line,
         string? condition = null,
+        string? hitCondition = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(line);
+        var normalizedHitCondition = NormalizeCondition(hitCondition);
+        if (normalizedHitCondition is not null && !DebugHitCondition.TryParse(normalizedHitCondition, out _))
+        {
+            StatusText = $"'{normalizedHitCondition}' is not a valid hit count. Use for example 5, >= 5 or % 5.";
+            return false;
+        }
+
         var fullPath = Path.GetFullPath(sourcePath);
         if (!_breakpointsBySource.TryGetValue(fullPath, out var definitions))
         {
@@ -307,9 +319,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         definitions.RemoveAll(item => item.Line == line);
-        definitions.Add(new BreakpointDefinition(line, NormalizeCondition(condition)));
+        definitions.Add(new BreakpointDefinition(line, NormalizeCondition(condition), normalizedHitCondition));
         definitions.Sort(static (left, right) => left.Line.CompareTo(right.Line));
         await ApplySourceBreakpointsAsync(fullPath, cancellationToken).ConfigureAwait(true);
+        return true;
     }
 
     public async Task RemoveBreakpointAsync(
@@ -515,7 +528,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         _breakpointsBySource.TryGetValue(sourcePath, out var definitions);
         definitions ??= [];
         var requested = definitions
-            .Select(static definition => new DebugSourceBreakpoint(definition.Line, definition.Condition))
+            .Select(static definition => new DebugSourceBreakpoint(
+                definition.Line,
+                definition.Condition,
+                definition.HitCondition))
             .ToArray();
 
         RemoveDisplayedBreakpoints(sourcePath);
@@ -528,7 +544,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     definition.Line,
                     definition.Condition,
                     IsVerified: false,
-                    Message: "Pending debug session."));
+                    Message: "Pending debug session.",
+                    HitCondition: definition.HitCondition));
             }
 
             OnPropertyChanged(nameof(HasBreakpoints));
@@ -548,7 +565,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     definition.Line,
                     definition.Condition,
                     IsVerified: false,
-                    result.Error.Message));
+                    result.Error.Message,
+                    definition.HitCondition));
             }
 
             OnPropertyChanged(nameof(HasBreakpoints));
@@ -564,7 +582,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                 resolved?.Line > 0 ? resolved.Line : definition.Line,
                 definition.Condition,
                 resolved?.Verified ?? false,
-                resolved?.Message));
+                resolved?.Message,
+                definition.HitCondition));
         }
 
         OnPropertyChanged(nameof(HasBreakpoints));
@@ -617,5 +636,5 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         return string.IsNullOrEmpty(normalized) ? null : normalized;
     }
 
-    private sealed record BreakpointDefinition(int Line, string? Condition);
+    private sealed record BreakpointDefinition(int Line, string? Condition, string? HitCondition = null);
 }

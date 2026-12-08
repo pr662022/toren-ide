@@ -126,11 +126,15 @@
 
       <TabItem Header="Breakpoints">
         <Grid RowDefinitions="Auto,*">
-          <Grid Grid.Row="0" Margin="10,8" RowDefinitions="Auto,Auto" RowSpacing="6">
+          <Grid Grid.Row="0" Margin="10,8" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
             <TextBox Grid.Column="0" PlaceholderText="Optional condition"
                      Text="{Binding BreakpointCondition, Mode=TwoWay}"
                      AutomationProperties.Name="Breakpoint condition" />
-            <Button Grid.Row="1" Classes="primary-action compact-action icon-add" Content="Add at Caret"
+            <TextBox Grid.Row="1" PlaceholderText="Optional hit count: 5, &gt;= 5 or % 5"
+                     Text="{Binding BreakpointHitCondition, Mode=TwoWay}"
+                     ToolTip.Tip="5 = stop on the 5th hit, &gt;= 5 = from the 5th hit on, % 5 = every 5th hit"
+                     AutomationProperties.Name="Breakpoint hit count" />
+            <Button Grid.Row="2" Classes="primary-action compact-action icon-add" Content="Add at Caret"
                     Click="AddBreakpoint_OnClick" AutomationProperties.Name="Add breakpoint at caret" />
           </Grid>
           <ListBox Grid.Row="1" ItemsSource="{Binding Breakpoints}">
@@ -142,6 +146,8 @@
                   <TextBlock Grid.Row="1" Classes="muted" Text="{Binding Line}" FontSize="11" />
                   <StackPanel Grid.Row="2" Grid.ColumnSpan="2" Spacing="1">
                     <TextBlock Text="{Binding Condition}" FontSize="11"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding HitConditionText}" FontSize="11"
                                TextTrimming="CharacterEllipsis" />
                     <TextBlock Classes="muted" Text="{Binding Message}" FontSize="11"
                                TextTrimming="CharacterEllipsis" />

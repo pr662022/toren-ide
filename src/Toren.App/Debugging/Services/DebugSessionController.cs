@@ -205,11 +205,21 @@ internal sealed class DebugSessionController
         }
 
         var location = _editor.Document.GetLocation(_editor.CaretOffset);
-        var condition = _viewModel.BreakpointCondition;
-        await _viewModel
-            .AddBreakpointAsync(activeDocument.Path, location.Line, condition)
+        var added = await _viewModel
+            .AddBreakpointAsync(
+                activeDocument.Path,
+                location.Line,
+                _viewModel.BreakpointCondition,
+                _viewModel.BreakpointHitCondition)
             .ConfigureAwait(true);
+        if (!added)
+        {
+            _setStatus(_viewModel.StatusText);
+            return;
+        }
+
         _viewModel.BreakpointCondition = string.Empty;
+        _viewModel.BreakpointHitCondition = string.Empty;
         _setStatus($"Breakpoint set at {activeDocument.Title}:{location.Line}.");
     }
 

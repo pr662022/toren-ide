@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading.Channels;
 using NUnit.Framework;
 using Toren.Core.Results;
 using Toren.Debugging.Contracts;
@@ -264,6 +265,114 @@ public sealed class DapDebugSessionServiceTests
         });
     }
 
+    [Test]
+    public async Task HitConditionIsCountedByTorenWhenTheAdapterCannot()
+    {
+        // Adapter without supportsHitConditionalBreakpoints (like netcoredbg): Toren counts hits
+        // using the top stack frame and silently resumes until "% 2" is met.
+        var sourcePath = Path.GetFullPath("Program.cs");
+        var live = Channel.CreateUnbounded<DapProtocolMessage>();
+        var client = new RecordingDebugAdapterClient { LiveNotifications = live };
+        client.ResponseBodies["setBreakpoints"] = """{"breakpoints":[{"id":1,"verified":true,"line":16}]}""";
+        client.ResponseBodies["stackTrace"] = JsonSerializer.Serialize(new
+        {
+            stackFrames = new[] { new { id = 0, name = "Main", line = 16, column = 5, source = new { path = sourcePath } } },
+        });
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            sourcePath,
+            [new DebugSourceBreakpoint(16, HitCondition: "% 2")],
+            timeout.Token);
+        var events = session.ReadEventsAsync(timeout.Token);
+        for (var hit = 1; hit <= 4; hit++)
+        {
+            live.Writer.TryWrite(AdapterEvent(hit, "stopped", """{"reason":"breakpoint","threadId":11}"""));
+        }
+
+        live.Writer.TryComplete();
+        using var sent = JsonDocument.Parse(client.Arguments[client.Commands.IndexOf("setBreakpoints")]);
+        var sentHitCondition = sent.RootElement.GetProperty("breakpoints")[0].GetProperty("hitCondition");
+        var stops = new List<DebugStoppedEvent>();
+        await foreach (var sessionEvent in events)
+        {
+            if (sessionEvent is DebugStoppedEvent stopped)
+            {
+                stops.Add(stopped);
+            }
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(breakpoints.IsSuccess, Is.True);
+            Assert.That(sentHitCondition.ValueKind, Is.EqualTo(JsonValueKind.Null), "Toren counts itself, so nothing is sent.");
+            Assert.That(stops, Has.Count.EqualTo(2), "Only hits 2 and 4 should be shown.");
+            Assert.That(client.Commands.Count(static command => command == "stackTrace"), Is.EqualTo(4));
+            Assert.That(client.Commands.Count(static command => command == "continue"), Is.EqualTo(2));
+        });
+    }
+
+    [Test]
+    public async Task HitConditionIsLeftToAnAdapterThatSupportsIt()
+    {
+        var client = new RecordingDebugAdapterClient
+        {
+            InitializeBody = """{"supportsHitConditionalBreakpoints":true}""",
+        };
+        client.ResponseBodies["setBreakpoints"] = """{"breakpoints":[{"id":1,"verified":true,"line":16}]}""";
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            "/workspace/Program.cs",
+            [new DebugSourceBreakpoint(16, HitCondition: ">= 3")]);
+
+        // Read the JSON instead of comparing text: the serializer may write ">" as "\u003E".
+        using var sent = JsonDocument.Parse(client.Arguments[^1]);
+        var hitCondition = sent.RootElement.GetProperty("breakpoints")[0].GetProperty("hitCondition").GetString();
+        Assert.Multiple(() =>
+        {
+            Assert.That(breakpoints.IsSuccess, Is.True);
+            Assert.That(hitCondition, Is.EqualTo(">= 3"));
+        });
+    }
+
+    [Test]
+    public async Task InvalidHitConditionIsRejectedBeforeAnythingIsSent()
+    {
+        var client = new RecordingDebugAdapterClient();
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            "/workspace/Program.cs",
+            [new DebugSourceBreakpoint(16, HitCondition: "often")]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(breakpoints.IsFailure, Is.True);
+            Assert.That(breakpoints.Error.Code, Is.EqualTo("debug.session.invalid-hit-condition"));
+            Assert.That(client.Commands, Does.Not.Contain("setBreakpoints"));
+        });
+    }
+
     private static DapProtocolMessage AdapterEvent(int sequence, string eventName, string body) =>
         new(
             sequence,
@@ -323,16 +432,32 @@ public sealed class DapDebugSessionServiceTests
         /// <summary>Optional JSON object returned as the body of the "initialize" response.</summary>
         public string? InitializeBody { get; init; }
 
+        /// <summary>Optional JSON response bodies by command, e.g. for "setBreakpoints" or "stackTrace".</summary>
+        public Dictionary<string, string> ResponseBodies { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>When set, notifications come from this channel instead of the constructor list.</summary>
+        public Channel<DapProtocolMessage>? LiveNotifications { get; init; }
+
         public Task<Result<DapProtocolMessage>> SendRequestAsync(
             string command,
             object? arguments = null,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Commands.Add(command);
-            Arguments.Add(arguments is null ? string.Empty : JsonSerializer.Serialize(arguments));
-            var body = command == "initialize" && InitializeBody is not null
-                ? $",\"body\":{InitializeBody}"
+            lock (Commands)
+            {
+                Commands.Add(command);
+                Arguments.Add(arguments is null ? string.Empty : JsonSerializer.Serialize(arguments));
+            }
+
+            var responseBody = command == "initialize" ? InitializeBody : null;
+            if (responseBody is null && ResponseBodies.TryGetValue(command, out var configuredBody))
+            {
+                responseBody = configuredBody;
+            }
+
+            var body = responseBody is not null
+                ? $",\"body\":{responseBody}"
                 : string.Empty;
             var response = new DapProtocolMessage(
                 Commands.Count + 100,
@@ -371,6 +496,16 @@ public sealed class DapDebugSessionServiceTests
         private async IAsyncEnumerable<DapProtocolMessage> EnumerateNotificationsAsync(
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
+            if (LiveNotifications is { } live)
+            {
+                await foreach (var notification in live.Reader.ReadAllAsync(cancellationToken))
+                {
+                    yield return notification;
+                }
+
+                yield break;
+            }
+
             foreach (var notification in _notifications)
             {
                 cancellationToken.ThrowIfCancellationRequested();

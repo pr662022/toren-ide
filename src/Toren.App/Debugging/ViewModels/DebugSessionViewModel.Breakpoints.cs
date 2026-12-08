@@ -24,7 +24,8 @@ public sealed partial class DebugSessionViewModel
             return false;
         }
 
-        await AddBreakpointAsync(fullPath, line, condition, cancellationToken).ConfigureAwait(true);
+        await AddBreakpointAsync(fullPath, line, condition, cancellationToken: cancellationToken)
+            .ConfigureAwait(true);
         return true;
     }
 }

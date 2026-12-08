@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
+using Toren.Core.IO;
 using Toren.Core.Results;
 using Toren.Debugging.Contracts;
 using Toren.Debugging.Models;
@@ -110,6 +111,7 @@ public sealed class DapDebugSessionService(
         private const string EndedBeforeStopErrorCode = "debug.session.ended-before-stop";
         private const string InvalidBreakpointResponseErrorCode = "debug.session.invalid-breakpoints";
         private const string InvalidStopErrorCode = "debug.session.invalid-stop";
+        private const string InvalidHitConditionErrorCode = "debug.session.invalid-hit-condition";
 
         private readonly IDebugAdapterClient _client = client;
 
@@ -123,6 +125,11 @@ public sealed class DapDebugSessionService(
         private readonly CancellationTokenSource _pumpCancellation = new();
         private Task? _pump;
         private bool _pumpCompleted;
+
+        // Hit counting done by Toren when the adapter cannot (netcoredbg): per source file,
+        // the breakpoints that have a hit condition and how often each has been hit.
+        private readonly object _hitGate = new();
+        private readonly Dictionary<string, List<HitCounter>> _hitCountersBySource = new(FileSystemPath.Comparer);
 
         private int _disconnected;
         private int _disposeState;
@@ -189,29 +196,55 @@ public sealed class DapDebugSessionService(
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
             ArgumentNullException.ThrowIfNull(breakpoints);
-            foreach (var breakpoint in breakpoints)
+            var hitConditions = new DebugHitCondition?[breakpoints.Count];
+            for (var index = 0; index < breakpoints.Count; index++)
             {
+                var breakpoint = breakpoints[index];
                 ArgumentOutOfRangeException.ThrowIfNegativeOrZero(breakpoint.Line);
+                if (string.IsNullOrWhiteSpace(breakpoint.HitCondition))
+                {
+                    continue;
+                }
+
+                if (!DebugHitCondition.TryParse(breakpoint.HitCondition, out hitConditions[index]))
+                {
+                    return Result.Failure<IReadOnlyList<DebugBreakpoint>>(
+                        OperationError.Create(
+                            InvalidHitConditionErrorCode,
+                            $"'{breakpoint.HitCondition}' is not a valid hit count. Use for example 5, >= 5 or % 5."));
+                }
             }
 
+            // Send hit conditions only to adapters that support them; otherwise Toren counts itself.
+            var adapterCountsHits = Capabilities.SupportsHitConditionalBreakpoints;
             var response = await _client.SendRequestAsync(
                 "setBreakpoints",
                 new
                 {
                     source = new { path = sourcePath },
                     breakpoints = breakpoints
-                        .Select(static breakpoint => new
+                        .Select(breakpoint => new
                         {
                             line = breakpoint.Line,
                             condition = breakpoint.Condition,
+                            hitCondition = adapterCountsHits ? breakpoint.HitCondition : null,
                         })
                         .ToArray(),
                     sourceModified = false,
                 },
                 cancellationToken).ConfigureAwait(false);
-            return response.IsFailure
-                ? Result.Failure<IReadOnlyList<DebugBreakpoint>>(response.Error)
-                : ParseBreakpoints(response.Value!.Payload, breakpoints);
+            if (response.IsFailure)
+            {
+                return Result.Failure<IReadOnlyList<DebugBreakpoint>>(response.Error);
+            }
+
+            var parsed = ParseBreakpoints(response.Value!.Payload, breakpoints);
+            if (parsed.IsSuccess && !adapterCountsHits)
+            {
+                UpdateHitCounters(sourcePath, breakpoints, hitConditions, parsed.Value!);
+            }
+
+            return parsed;
         }
 
         public async Task<Result<IReadOnlyList<DebugStackFrame>>> GetStackTraceAsync(
@@ -447,6 +480,15 @@ public sealed class DapDebugSessionService(
                     }
 
                     var sessionEvent = DapDebugEventParser.Parse(message);
+                    if (sessionEvent is DebugStoppedEvent { ThreadId: { } threadId, Reason: "breakpoint" } stopped
+                        && HasHitCounters()
+                        && await ResumeIfHitConditionNotMetAsync(stopped, threadId, cancellationToken)
+                            .ConfigureAwait(false))
+                    {
+                        // Toren counted this hit and resumed; nobody needs to see the stop.
+                        continue;
+                    }
+
                     if (sessionEvent is DebugStoppedEvent or DebugExitedEvent or DebugTerminatedEvent)
                     {
                         _stopEvents.Writer.TryWrite(sessionEvent);
@@ -466,6 +508,133 @@ public sealed class DapDebugSessionService(
             finally
             {
                 CompleteEventStreams();
+            }
+        }
+
+        private bool HasHitCounters()
+        {
+            lock (_hitGate)
+            {
+                return _hitCountersBySource.Count > 0;
+            }
+        }
+
+        private void UpdateHitCounters(
+            string sourcePath,
+            IReadOnlyList<DebugSourceBreakpoint> requested,
+            DebugHitCondition?[] hitConditions,
+            IReadOnlyList<DebugBreakpoint> resolved)
+        {
+            var key = Path.GetFullPath(sourcePath);
+            lock (_hitGate)
+            {
+                _hitCountersBySource.TryGetValue(key, out var previous);
+                var counters = new List<HitCounter>();
+                for (var index = 0; index < requested.Count; index++)
+                {
+                    if (hitConditions[index] is not { } condition)
+                    {
+                        continue;
+                    }
+
+                    var line = index < resolved.Count && resolved[index].Line > 0
+                        ? resolved[index].Line
+                        : requested[index].Line;
+                    var id = index < resolved.Count ? resolved[index].Id : null;
+
+                    // Re-sending the same breakpoint (e.g. when another one in the file changes)
+                    // keeps its hit count; a new or changed hit condition starts from zero.
+                    var hits = previous?.FirstOrDefault(counter =>
+                        counter.Line == line && counter.Condition == condition)?.Hits ?? 0;
+                    counters.Add(new HitCounter(id, line, condition) { Hits = hits });
+                }
+
+                if (counters.Count == 0)
+                {
+                    _hitCountersBySource.Remove(key);
+                }
+                else
+                {
+                    _hitCountersBySource[key] = counters;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Counts a breakpoint hit. Returns true when the hit condition is not met yet and the
+        /// debuggee was resumed, so the stop must not be shown.
+        /// </summary>
+        private async Task<bool> ResumeIfHitConditionNotMetAsync(
+            DebugStoppedEvent stopped,
+            int threadId,
+            CancellationToken cancellationToken)
+        {
+            var counter = stopped.HitBreakpointIds.Count > 0
+                ? FindHitCounter(stopped.HitBreakpointIds)
+                : await FindHitCounterAtTopFrameAsync(threadId, cancellationToken).ConfigureAwait(false);
+            if (counter is null)
+            {
+                return false;
+            }
+
+            bool conditionMet;
+            lock (_hitGate)
+            {
+                counter.Hits++;
+                conditionMet = counter.Condition.IsMet(counter.Hits);
+            }
+
+            if (conditionMet)
+            {
+                return false;
+            }
+
+            var resumed = await _client.SendRequestAsync(
+                "continue",
+                new { threadId },
+                cancellationToken).ConfigureAwait(false);
+
+            // If resuming failed, show the stop rather than leave the debuggee silently paused.
+            return resumed.IsSuccess;
+        }
+
+        private HitCounter? FindHitCounter(IReadOnlyList<int> breakpointIds)
+        {
+            lock (_hitGate)
+            {
+                return _hitCountersBySource.Values
+                    .SelectMany(static counters => counters)
+                    .FirstOrDefault(counter => counter.BreakpointId is { } id && breakpointIds.Contains(id));
+            }
+        }
+
+        private async Task<HitCounter?> FindHitCounterAtTopFrameAsync(
+            int threadId,
+            CancellationToken cancellationToken)
+        {
+            // netcoredbg does not report which breakpoint was hit, so use where the thread stopped.
+            var response = await _client.SendRequestAsync(
+                "stackTrace",
+                new { threadId, startFrame = 0, levels = 1 },
+                cancellationToken).ConfigureAwait(false);
+            if (response.IsFailure)
+            {
+                return null;
+            }
+
+            var frames = DapDebugInspectionParser.ParseStackTrace(response.Value!.Payload);
+            if (frames.IsFailure
+                || frames.Value!.Count == 0
+                || frames.Value[0] is not { SourcePath: { } sourcePath, Line: { } line })
+            {
+                return null;
+            }
+
+            lock (_hitGate)
+            {
+                return _hitCountersBySource.TryGetValue(Path.GetFullPath(sourcePath), out var counters)
+                    ? counters.FirstOrDefault(counter => counter.Line == line)
+                    : null;
             }
         }
 
@@ -558,6 +727,17 @@ public sealed class DapDebugSessionService(
             DebugEvaluationContext.Hover => "hover",
             _ => throw new ArgumentOutOfRangeException(nameof(context)),
         };
+
+        private sealed class HitCounter(int? breakpointId, int line, DebugHitCondition condition)
+        {
+            public int? BreakpointId { get; } = breakpointId;
+
+            public int Line { get; } = line;
+
+            public DebugHitCondition Condition { get; } = condition;
+
+            public int Hits { get; set; }
+        }
 
         private static Result<IReadOnlyList<DebugBreakpoint>> ParseBreakpoints(
             string payload,

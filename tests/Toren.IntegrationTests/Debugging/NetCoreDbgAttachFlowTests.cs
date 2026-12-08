@@ -245,6 +245,38 @@ public sealed class NetCoreDbgAttachFlowTests
         await ReleaseAsync(session, second.ThreadId, timeout.Token);
     }
 
+    [Test]
+    public async Task HitCountBreakpointStopsOnlyOnEveryNthHit()
+    {
+        // netcoredbg has no hit conditions; Toren counts hits itself and resumes in between.
+        const int Every = 4;
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine, HitCondition: $"% {Every}")],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+
+        var first = await StopAndReadCounterAsync(session, log, timeout.Token);
+        Assert.That((await session.ContinueAsync(first.ThreadId, timeout.Token)).IsSuccess, Is.True);
+        var second = await StopAndReadCounterAsync(session, log, timeout.Token);
+
+        Assert.That(
+            second.Counter - first.Counter,
+            Is.EqualTo(Every),
+            "Each loop iteration is one hit, so two shown stops must be exactly 4 iterations apart.");
+
+        await ReleaseAsync(session, second.ThreadId, timeout.Token);
+    }
+
     private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(
         IDebugSession session,
         CancellationToken cancellationToken)
