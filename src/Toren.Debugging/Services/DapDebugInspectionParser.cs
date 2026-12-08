@@ -26,7 +26,7 @@ internal static class DapDebugInspectionParser
         foreach (var element in framesElement.EnumerateArray())
         {
             if (element.ValueKind != JsonValueKind.Object
-                || !TryGetPositiveInt32(element, "id", out var id)
+                || !TryGetNonNegativeInt32(element, "id", out var id)
                 || !TryGetRequiredString(element, "name", out var name))
             {
                 return Failure<IReadOnlyList<DebugStackFrame>>(
@@ -160,7 +160,7 @@ internal static class DapDebugInspectionParser
         foreach (var target in targetsElement.EnumerateArray())
         {
             if (target.ValueKind == JsonValueKind.Object
-                && TryGetPositiveInt32(target, "id", out var id))
+                && TryGetNonNegativeInt32(target, "id", out var id))
             {
                 return Result.Success(id);
             }
@@ -204,17 +204,7 @@ internal static class DapDebugInspectionParser
         return false;
     }
 
-    private static bool TryGetPositiveInt32(
-        JsonElement element,
-        string propertyName,
-        out int value)
-    {
-        value = 0;
-        return element.TryGetProperty(propertyName, out var property)
-            && property.TryGetInt32(out value)
-            && value > 0;
-    }
-
+    // DAP ids are plain integers; netcoredbg starts frame ids at 0, so 0 must be accepted.
     private static bool TryGetNonNegativeInt32(
         JsonElement element,
         string propertyName,

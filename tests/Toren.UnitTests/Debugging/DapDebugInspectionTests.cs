@@ -58,6 +58,35 @@ public sealed class DapDebugInspectionTests
     }
 
     [Test]
+    public async Task FrameIdZeroIsAcceptedAndUsedForScopesAndEvaluation()
+    {
+        // netcoredbg numbers stack frames from 0; DAP allows any integer id.
+        var client = new InspectionClient(frameId: 0);
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new TransportFactory(),
+            new ClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        var stack = await session.GetStackTraceAsync(7);
+        Assert.That(stack.IsSuccess, Is.True, () => stack.Error.Message);
+        var frameId = stack.Value![0].Id;
+        var scopes = await session.GetScopesAsync(frameId);
+        var evaluation = await session.EvaluateAsync("count", frameId);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(frameId, Is.Zero);
+            Assert.That(scopes.IsSuccess, Is.True);
+            Assert.That(evaluation.IsSuccess, Is.True);
+            Assert.That(client.Arguments["scopes"], Does.Contain("\"frameId\":0"));
+            Assert.That(client.Arguments["evaluate"], Does.Contain("\"frameId\":0"));
+        });
+    }
+
+    [Test]
     public async Task InvalidInspectionPayloadReturnsRecoverableFailure()
     {
         var client = new InspectionClient(invalidVariables: true);
@@ -97,7 +126,7 @@ public sealed class DapDebugInspectionTests
         public IDebugAdapterClient Create(IDebugAdapterTransport transport) => client;
     }
 
-    private sealed class InspectionClient(bool invalidVariables = false) : IDebugAdapterClient
+    private sealed class InspectionClient(bool invalidVariables = false, int frameId = 101) : IDebugAdapterClient
     {
         private int _sequence;
 
@@ -119,7 +148,7 @@ public sealed class DapDebugInspectionTests
                     {
                         new
                         {
-                            id = 101,
+                            id = frameId,
                             name = "Program.Main()",
                             source = new { path = "/workspace/Program.cs" },
                             line = 12,

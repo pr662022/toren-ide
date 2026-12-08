@@ -199,7 +199,7 @@ public sealed class DapDebugSessionService(
             int frameId,
             CancellationToken cancellationToken = default)
         {
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameId);
+            ArgumentOutOfRangeException.ThrowIfNegative(frameId);
             var response = await _client.SendRequestAsync(
                 "scopes",
                 new { frameId },
@@ -232,7 +232,7 @@ public sealed class DapDebugSessionService(
             ArgumentException.ThrowIfNullOrWhiteSpace(expression);
             if (frameId.HasValue)
             {
-                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frameId.Value);
+                ArgumentOutOfRangeException.ThrowIfNegative(frameId.Value);
             }
 
             var response = await _client.SendRequestAsync(
