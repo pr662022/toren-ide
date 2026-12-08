@@ -17,6 +17,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         new(PathComparer);
     private int _lastThreadId;
 
+    // Incremented whenever the paused state is cleared or refreshed. A refresh that finds the
+    // number changed after an await was overtaken by a newer stop or a resume, and gives up.
+    private int _refreshGeneration;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanEvaluate))]
     private DebugStackFrame? _selectedFrame;
@@ -110,8 +114,14 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
+        var generation = ++_refreshGeneration;
 
         var stack = await _coordinator.GetStackTraceAsync(threadId, cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
         if (stack.IsFailure)
         {
             StatusText = stack.Error.Message;
@@ -131,6 +141,11 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         await RefreshWatchesAsync(cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
         StatusText = StackFrames.Count > 0
             ? $"Paused: {StackFrames[0].Name}"
             : $"Paused on thread {threadId}.";
@@ -145,8 +160,14 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         ArgumentNullException.ThrowIfNull(frame);
         SelectedFrame = frame;
         Locals.Clear();
+        var generation = _refreshGeneration;
 
         var scopes = await _coordinator.GetScopesAsync(frame.Id, cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
         if (scopes.IsFailure)
         {
             StatusText = scopes.Error.Message;
@@ -164,6 +185,11 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             var variables = await _coordinator
                 .GetVariablesAsync(scope.VariablesReference, cancellationToken)
                 .ConfigureAwait(true);
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
+
             if (variables.IsFailure)
             {
                 StatusText = variables.Error.Message;
@@ -240,6 +266,22 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         ConsoleLines.Add(result.IsSuccess
             ? new DebugConsoleLineViewModel(result.Value!.Value)
             : new DebugConsoleLineViewModel(result.Error.Message, IsError: true));
+        OnPropertyChanged(nameof(HasConsoleLines));
+    }
+
+    /// <summary>Shows text reported by the debug adapter (debugger messages, or program output when launched).</summary>
+    public void AppendOutput(DebugOutputEvent output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        var text = output.Output.TrimEnd('\r', '\n');
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        ConsoleLines.Add(new DebugConsoleLineViewModel(
+            text,
+            IsError: string.Equals(output.Category, "stderr", StringComparison.Ordinal)));
         OnPropertyChanged(nameof(HasConsoleLines));
     }
 
@@ -403,15 +445,23 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private async Task ResumeAsync(Task<Result<bool>> operation, string statusText)
     {
+        // Clear before awaiting: the next stop may be shown while the command is still completing,
+        // and clearing afterwards would wipe that fresh stack.
+        ClearPausedState();
+        StatusText = statusText;
+        NotifyStateProperties();
+        NotifyCollectionProperties();
+
         var result = await operation.ConfigureAwait(true);
-        if (result.IsSuccess)
-        {
-            ClearPausedState();
-            StatusText = statusText;
-        }
-        else
+        if (result.IsFailure)
         {
             StatusText = result.Error.Message;
+            if (_coordinator.StoppedThreadId is { } threadId)
+            {
+                // The command was rejected, so the debuggee is still paused: show it again.
+                await RefreshStoppedStateAsync(threadId).ConfigureAwait(true);
+                StatusText = result.Error.Message;
+            }
         }
 
         NotifyStateProperties();
@@ -533,6 +583,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private void ClearPausedState()
     {
+        _refreshGeneration++;
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;

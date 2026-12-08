@@ -12,10 +12,17 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
         ?? throw new ArgumentNullException(nameof(sessionService));
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IDebugSession? _session;
+    private CancellationTokenSource? _eventListening;
     private int _stoppedThreadId;
     private bool _disposed;
 
     public event EventHandler? StateChanged;
+
+    /// <summary>The adapter reported a stop. Raised on a background thread.</summary>
+    public event EventHandler<DebugStopInfo>? Stopped;
+
+    /// <summary>The adapter reported output text. Raised on a background thread.</summary>
+    public event EventHandler<DebugOutputEvent>? OutputReceived;
 
     public bool IsAttached => _session is not null;
 
@@ -51,6 +58,7 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
 
             _session = attached.Value;
             Interlocked.Exchange(ref _stoppedThreadId, 0);
+            StartListening(attached.Value!);
             NotifyStateChanged();
             return Result.Success(true);
         }
@@ -133,16 +141,12 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
             session => session.EvaluateAsync(expression, frameId, context, cancellationToken),
             cancellationToken);
 
-    public async Task<Result<bool>> ContinueAsync(
+    public Task<Result<bool>> ContinueAsync(
         int threadId,
-        CancellationToken cancellationToken = default)
-    {
-        var result = await WithSessionAsync(
+        CancellationToken cancellationToken = default) =>
+        ResumeAsync(
             session => session.ContinueAsync(threadId, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
-        ClearStoppedThreadOnSuccess(result);
-        return result;
-    }
+            cancellationToken);
 
     public Task<Result<bool>> PauseAsync(
         int threadId,
@@ -274,18 +278,110 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
         Func<IDebugSession, Task<Result<bool>>> action,
         CancellationToken cancellationToken)
     {
+        // Mark the debuggee as running BEFORE sending the command. A fast step can produce the next
+        // "stopped" event before the command's response is processed; clearing afterwards would
+        // overwrite that newer stop and leave the UI thinking the debuggee is running.
+        var previousThreadId = Interlocked.Exchange(ref _stoppedThreadId, 0);
         var result = await WithSessionAsync(action, cancellationToken).ConfigureAwait(false);
-        ClearStoppedThreadOnSuccess(result);
+        if (result.IsFailure)
+        {
+            // Still paused: restore, unless a newer stop has arrived in the meantime.
+            Interlocked.CompareExchange(ref _stoppedThreadId, previousThreadId, 0);
+        }
+
+        NotifyStateChanged();
         return result;
     }
 
-    private void ClearStoppedThreadOnSuccess(Result<bool> result)
+    private void StartListening(IDebugSession session)
     {
-        if (result.IsSuccess)
+        var cancellation = new CancellationTokenSource();
+        _eventListening = cancellation;
+
+        // Subscribe synchronously so no event between attach and the first read is missed.
+        var events = session.ReadEventsAsync(cancellation.Token);
+        _ = Task.Run(() => ListenAsync(session, events, cancellation.Token));
+    }
+
+    private async Task ListenAsync(
+        IDebugSession session,
+        IAsyncEnumerable<DebugSessionEvent> events,
+        CancellationToken cancellationToken)
+    {
+        try
         {
-            Interlocked.Exchange(ref _stoppedThreadId, 0);
-            NotifyStateChanged();
+            await foreach (var sessionEvent in events.ConfigureAwait(false))
+            {
+                if (!ReferenceEquals(Volatile.Read(ref _session), session))
+                {
+                    return;
+                }
+
+                switch (sessionEvent)
+                {
+                    case DebugStoppedEvent { ThreadId: { } threadId } stopped:
+                        Interlocked.Exchange(ref _stoppedThreadId, threadId);
+                        Stopped?.Invoke(this, new DebugStopInfo(threadId, stopped.Reason));
+                        NotifyStateChanged();
+                        break;
+
+                    case DebugContinuedEvent:
+                        if (Interlocked.Exchange(ref _stoppedThreadId, 0) != 0)
+                        {
+                            NotifyStateChanged();
+                        }
+
+                        break;
+
+                    case DebugOutputEvent output when output.Category != "telemetry":
+                        OutputReceived?.Invoke(this, output);
+                        break;
+
+                    case DebugTerminatedEvent:
+                        await EndSessionAfterTerminationAsync(session).ConfigureAwait(false);
+                        return;
+                }
+            }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The session was replaced, stopped or disposed.
+        }
+    }
+
+    private async Task EndSessionAfterTerminationAsync(IDebugSession session)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            // Stop/Disconnect may already have ended this session while we waited for the gate.
+            if (!ReferenceEquals(_session, session))
+            {
+                return;
+            }
+
+            await DisposeSessionAsync().ConfigureAwait(false);
+            Interlocked.Exchange(ref _stoppedThreadId, 0);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        NotifyStateChanged();
     }
 
     private async Task<Result<T>> WithSessionAsync<T>(
@@ -322,7 +418,14 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
         }
 
         var session = _session;
-        _session = null;
+        Volatile.Write(ref _session, null);
+        if (_eventListening is { } listening)
+        {
+            _eventListening = null;
+            await listening.CancelAsync().ConfigureAwait(false);
+            listening.Dispose();
+        }
+
         await session.DisposeAsync().ConfigureAwait(false);
     }
 

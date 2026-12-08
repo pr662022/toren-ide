@@ -22,8 +22,7 @@ internal sealed class DebugSessionController
     private readonly Button _debugButton;
     private readonly SidebarController _sidebar;
     private readonly DebugPanel _panel;
-    private CancellationTokenSource? _monitorCancellation;
-    private bool _monitorRunning;
+    private bool _wasAttached;
     private bool _detached;
 
     private DebugSessionController(
@@ -56,6 +55,8 @@ internal sealed class DebugSessionController
         ToolTip.SetTip(_debugButton, "Debug");
         _debugButton.Click += DebugButton_OnClick;
         _coordinator.StateChanged += Coordinator_OnStateChanged;
+        _coordinator.Stopped += Coordinator_OnStopped;
+        _coordinator.OutputReceived += Coordinator_OnOutputReceived;
         _window.KeyDown += Window_OnKeyDown;
         _window.Closed += Window_OnClosed;
         SynchronizeSession();
@@ -125,6 +126,22 @@ internal sealed class DebugSessionController
         Dispatcher.UIThread.Post(SynchronizeSession);
     }
 
+    private void Coordinator_OnStopped(object? sender, DebugStopInfo stop)
+    {
+        Dispatcher.UIThread.Post(() => _ = ShowStopAsync(stop));
+    }
+
+    private void Coordinator_OnOutputReceived(object? sender, DebugOutputEvent output)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_detached)
+            {
+                _viewModel.AppendOutput(output);
+            }
+        });
+    }
+
     private void SynchronizeSession()
     {
         if (_detached)
@@ -135,76 +152,35 @@ internal sealed class DebugSessionController
         _viewModel.RefreshSessionState();
         if (!_coordinator.IsAttached)
         {
-            CancelMonitor();
+            _wasAttached = false;
             _viewModel.ResetSession();
             return;
         }
 
-        _ = _viewModel.ApplyAllBreakpointsAsync();
-        StartMonitor();
+        // Breakpoints are sent once per new session, not on every stop/continue state change.
+        if (!_wasAttached)
+        {
+            _wasAttached = true;
+            _ = _viewModel.ApplyAllBreakpointsAsync();
+        }
     }
 
-    private void StartMonitor()
+    private async Task ShowStopAsync(DebugStopInfo stop)
     {
-        if (_monitorRunning || !_coordinator.IsAttached)
+        // The debuggee may have resumed again before this ran on the UI thread.
+        if (_detached || _coordinator.StoppedThreadId != stop.ThreadId)
         {
             return;
         }
 
-        CancelMonitor();
-        var cancellation = new CancellationTokenSource();
-        _monitorCancellation = cancellation;
-        _monitorRunning = true;
-        _ = MonitorStopsAsync(cancellation);
-    }
-
-    private async Task MonitorStopsAsync(CancellationTokenSource cancellation)
-    {
-        try
+        await _viewModel.RefreshStoppedStateAsync(stop.ThreadId).ConfigureAwait(true);
+        if (_detached)
         {
-            while (!cancellation.IsCancellationRequested && _coordinator.IsAttached)
-            {
-                var stopped = await _viewModel
-                    .WaitForStopAndRefreshAsync(cancellation.Token)
-                    .ConfigureAwait(true);
-                if (stopped.IsFailure)
-                {
-                    if (!cancellation.IsCancellationRequested && _coordinator.IsAttached)
-                    {
-                        _setStatus(stopped.Error.Message);
-                    }
-
-                    break;
-                }
-
-                _sidebar.Show("DebugActivityButton");
-                _setStatus(_viewModel.StatusText);
-                while (!cancellation.IsCancellationRequested
-                       && _coordinator.IsAttached
-                       && _coordinator.StoppedThreadId.HasValue)
-                {
-                    await Task.Delay(50, cancellation.Token).ConfigureAwait(true);
-                }
-            }
+            return;
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            // A session state change or window close superseded this monitor.
-        }
-        finally
-        {
-            if (ReferenceEquals(_monitorCancellation, cancellation))
-            {
-                _monitorCancellation = null;
-            }
 
-            _monitorRunning = false;
-            cancellation.Dispose();
-            if (!_detached && _coordinator.IsAttached && !_coordinator.StoppedThreadId.HasValue)
-            {
-                StartMonitor();
-            }
-        }
+        _sidebar.Show("DebugActivityButton");
+        _setStatus(_viewModel.StatusText);
     }
 
     private async Task NavigateFrameAsync(DebugStackFrame frame)
@@ -279,12 +255,6 @@ internal sealed class DebugSessionController
         _setStatus($"Opened {opened.Value.Title}:{targetLine}");
     }
 
-    private void CancelMonitor()
-    {
-        _monitorCancellation?.Cancel();
-        _monitorCancellation = null;
-    }
-
     private void Window_OnClosed(object? sender, EventArgs eventArgs)
     {
         Detach();
@@ -298,9 +268,10 @@ internal sealed class DebugSessionController
         }
 
         _detached = true;
-        CancelMonitor();
         _debugButton.Click -= DebugButton_OnClick;
         _coordinator.StateChanged -= Coordinator_OnStateChanged;
+        _coordinator.Stopped -= Coordinator_OnStopped;
+        _coordinator.OutputReceived -= Coordinator_OnOutputReceived;
         _window.KeyDown -= Window_OnKeyDown;
         _window.Closed -= Window_OnClosed;
         _panel.NavigateFrameAsync = null;

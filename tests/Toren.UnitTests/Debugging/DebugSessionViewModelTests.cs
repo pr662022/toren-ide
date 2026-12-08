@@ -100,6 +100,25 @@ public sealed class DebugSessionViewModelTests
         });
     }
 
+    [Test]
+    public async Task AdapterOutputIsShownInConsoleTrimmedAndStderrMarkedAsError()
+    {
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(new StubSession()));
+        var viewModel = new DebugSessionViewModel(coordinator);
+
+        viewModel.AppendOutput(new DebugOutputEvent("console", "Loaded 'App.dll'\r\n"));
+        viewModel.AppendOutput(new DebugOutputEvent("stdout", "\n"));
+        viewModel.AppendOutput(new DebugOutputEvent("stderr", "boom\n"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.ConsoleLines, Has.Count.EqualTo(2));
+            Assert.That(viewModel.ConsoleLines[0], Is.EqualTo(new DebugConsoleLineViewModel("Loaded 'App.dll'")));
+            Assert.That(viewModel.ConsoleLines[1], Is.EqualTo(new DebugConsoleLineViewModel("boom", IsError: true)));
+            Assert.That(viewModel.HasConsoleLines, Is.True);
+        });
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(

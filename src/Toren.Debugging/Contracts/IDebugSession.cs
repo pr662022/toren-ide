@@ -15,6 +15,16 @@ public interface IDebugSession : IAsyncDisposable
 
     Task<Result<DebugStopInfo>> WaitForStopAsync(CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Every event the adapter reports from now on (stopped, continued, thread, output, ...).
+    /// Several callers can listen at the same time; each receives all events from the moment it subscribes.
+    /// Events are buffered by the adapter client until the first listener (or <see cref="WaitForStopAsync"/>)
+    /// starts reading, so subscribe right after attaching to see everything. Enumerate the result or
+    /// cancel the token, otherwise the subscription stays open until the session ends.
+    /// </summary>
+    IAsyncEnumerable<DebugSessionEvent> ReadEventsAsync(CancellationToken cancellationToken = default) =>
+        NoDebugSessionEvents.ReadAsync(cancellationToken);
+
     Task<Result<IReadOnlyList<DebugBreakpoint>>> SetBreakpointsAsync(
         string sourcePath,
         IReadOnlyList<DebugSourceBreakpoint> breakpoints,

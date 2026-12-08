@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading.Channels;
 using Toren.Core.Results;
 using Toren.Debugging.Contracts;
 using Toren.Debugging.Models;
@@ -110,6 +112,18 @@ public sealed class DapDebugSessionService(
         private const string InvalidStopErrorCode = "debug.session.invalid-stop";
 
         private readonly IDebugAdapterClient _client = client;
+
+        // Event pump: one reader of the adapter's notifications for the whole session.
+        // Every event goes to all current subscribers; stop-related events are also queued
+        // for WaitForStopAsync, so a stop is never lost while nobody is waiting.
+        private readonly object _eventGate = new();
+        private readonly List<Channel<DebugSessionEvent>> _subscribers = [];
+        private readonly Channel<DebugSessionEvent> _stopEvents = Channel.CreateUnbounded<DebugSessionEvent>(
+            new UnboundedChannelOptions { SingleWriter = true });
+        private readonly CancellationTokenSource _pumpCancellation = new();
+        private Task? _pump;
+        private bool _pumpCompleted;
+
         private int _disconnected;
         private int _disposeState;
 
@@ -117,31 +131,49 @@ public sealed class DapDebugSessionService(
 
         public DebugCapabilities Capabilities { get; } = capabilities;
 
+        public IAsyncEnumerable<DebugSessionEvent> ReadEventsAsync(
+            CancellationToken cancellationToken = default)
+        {
+            // Register now (not on first MoveNext), so no event is missed between this call and enumeration.
+            var subscriber = Channel.CreateUnbounded<DebugSessionEvent>(
+                new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+            lock (_eventGate)
+            {
+                if (_pumpCompleted)
+                {
+                    subscriber.Writer.TryComplete();
+                }
+                else
+                {
+                    _subscribers.Add(subscriber);
+                }
+            }
+
+            EnsurePumpStarted();
+            return ReadSubscriberAsync(subscriber, cancellationToken);
+        }
+
         public async Task<Result<DebugStopInfo>> WaitForStopAsync(
             CancellationToken cancellationToken = default)
         {
-            await foreach (var notification in _client
-                .ReadNotificationsAsync(cancellationToken)
+            EnsurePumpStarted();
+            await foreach (var sessionEvent in _stopEvents.Reader
+                .ReadAllAsync(cancellationToken)
                 .ConfigureAwait(false))
             {
-                if (notification.Kind != DapProtocolMessageKind.Event)
+                return sessionEvent switch
                 {
-                    continue;
-                }
-
-                if (string.Equals(notification.EventName, "stopped", StringComparison.Ordinal))
-                {
-                    return ParseStop(notification.Payload);
-                }
-
-                if (string.Equals(notification.EventName, "exited", StringComparison.Ordinal)
-                    || string.Equals(notification.EventName, "terminated", StringComparison.Ordinal))
-                {
-                    return Result.Failure<DebugStopInfo>(
+                    DebugStoppedEvent { ThreadId: { } threadId } stopped =>
+                        Result.Success(new DebugStopInfo(threadId, stopped.Reason)),
+                    DebugStoppedEvent => Result.Failure<DebugStopInfo>(
+                        OperationError.Create(
+                            InvalidStopErrorCode,
+                            "The debug adapter reported a stopped event without a valid thread id.")),
+                    _ => Result.Failure<DebugStopInfo>(
                         OperationError.Create(
                             EndedBeforeStopErrorCode,
-                            "The debuggee ended before the debugger reported a stopped thread."));
-                }
+                            "The debuggee ended before the debugger reported a stopped thread.")),
+                };
             }
 
             return Result.Failure<DebugStopInfo>(
@@ -351,12 +383,136 @@ public sealed class DapDebugSessionService(
                 return;
             }
 
+            await _pumpCancellation.CancelAsync().ConfigureAwait(false);
             if (Volatile.Read(ref _disconnected) == 0)
             {
                 _client.Terminate();
             }
 
             await _client.DisposeAsync().ConfigureAwait(false);
+
+            Task? pump;
+            lock (_eventGate)
+            {
+                pump = _pump;
+            }
+
+            if (pump is not null)
+            {
+                await pump.ConfigureAwait(false);
+            }
+
+            CompleteEventStreams();
+            _pumpCancellation.Dispose();
+        }
+
+        private void EnsurePumpStarted()
+        {
+            var completeNow = false;
+            lock (_eventGate)
+            {
+                if (_pump is not null || _pumpCompleted)
+                {
+                    return;
+                }
+
+                if (Volatile.Read(ref _disposeState) != 0)
+                {
+                    completeNow = true;
+                }
+                else
+                {
+                    // Task.Run: the pump must not start running inside this lock.
+                    _pump = Task.Run(() => PumpAsync(_pumpCancellation.Token));
+                }
+            }
+
+            if (completeNow)
+            {
+                CompleteEventStreams();
+            }
+        }
+
+        private async Task PumpAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await foreach (var message in _client
+                    .ReadNotificationsAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    if (message.Kind != DapProtocolMessageKind.Event)
+                    {
+                        continue;
+                    }
+
+                    var sessionEvent = DapDebugEventParser.Parse(message);
+                    if (sessionEvent is DebugStoppedEvent or DebugExitedEvent or DebugTerminatedEvent)
+                    {
+                        _stopEvents.Writer.TryWrite(sessionEvent);
+                    }
+
+                    Publish(sessionEvent);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The session is being disposed.
+            }
+            catch (ObjectDisposedException)
+            {
+                // The client was disposed before the pump started reading.
+            }
+            finally
+            {
+                CompleteEventStreams();
+            }
+        }
+
+        private void Publish(DebugSessionEvent sessionEvent)
+        {
+            lock (_eventGate)
+            {
+                foreach (var subscriber in _subscribers)
+                {
+                    subscriber.Writer.TryWrite(sessionEvent);
+                }
+            }
+        }
+
+        private void CompleteEventStreams()
+        {
+            lock (_eventGate)
+            {
+                _pumpCompleted = true;
+                _stopEvents.Writer.TryComplete();
+                foreach (var subscriber in _subscribers)
+                {
+                    subscriber.Writer.TryComplete();
+                }
+            }
+        }
+
+        private async IAsyncEnumerable<DebugSessionEvent> ReadSubscriberAsync(
+            Channel<DebugSessionEvent> subscriber,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            try
+            {
+                await foreach (var sessionEvent in subscriber.Reader
+                    .ReadAllAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    yield return sessionEvent;
+                }
+            }
+            finally
+            {
+                lock (_eventGate)
+                {
+                    _subscribers.Remove(subscriber);
+                }
+            }
         }
 
         private async Task<Result<bool>> DisconnectCoreAsync(
@@ -454,29 +610,6 @@ public sealed class DapDebugSessionService(
             }
 
             return Result.Success<IReadOnlyList<DebugBreakpoint>>(parsed);
-        }
-
-        private static Result<DebugStopInfo> ParseStop(string payload)
-        {
-            using var document = JsonDocument.Parse(payload);
-            var root = document.RootElement;
-            if (!root.TryGetProperty("body", out var body)
-                || body.ValueKind != JsonValueKind.Object
-                || !body.TryGetProperty("threadId", out var threadIdProperty)
-                || !threadIdProperty.TryGetInt32(out var threadId)
-                || threadId <= 0)
-            {
-                return Result.Failure<DebugStopInfo>(
-                    OperationError.Create(
-                        InvalidStopErrorCode,
-                        "The debug adapter reported a stopped event without a valid thread id."));
-            }
-
-            var reason = body.TryGetProperty("reason", out var reasonProperty)
-                && reasonProperty.ValueKind == JsonValueKind.String
-                ? reasonProperty.GetString()
-                : null;
-            return Result.Success(new DebugStopInfo(threadId, reason));
         }
     }
 }

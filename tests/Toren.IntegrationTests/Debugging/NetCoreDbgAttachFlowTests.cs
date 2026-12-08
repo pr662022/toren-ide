@@ -159,6 +159,59 @@ public sealed class NetCoreDbgAttachFlowTests
     }
 
     [Test]
+    public async Task EventStreamDeliversEveryAdapterEventAlongsideWaitForStop()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(new DapWireLog())
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        // Subscribe first, then use WaitForStopAsync as the app does today: both must see the stop.
+        var events = new List<DebugSessionEvent>();
+        var stream = session.ReadEventsAsync(timeout.Token);
+        var listening = Task.Run(async () =>
+        {
+            await foreach (var sessionEvent in stream)
+            {
+                lock (events)
+                {
+                    events.Add(sessionEvent);
+                }
+            }
+        });
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine)],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+        var stop = await WaitForBreakpointStopAsync(session, timeout.Token);
+        await ReleaseAsync(session, stop.ThreadId, timeout.Token);
+
+        // Disposing the session ends the event stream, which completes the listener.
+        await session.DisposeAsync();
+        await listening.WaitAsync(timeout.Token);
+
+        TestContext.Out.WriteLine("Events received by the subscriber:");
+        foreach (var sessionEvent in events)
+        {
+            TestContext.Out.WriteLine($"  {sessionEvent}");
+        }
+
+        var stopped = events.OfType<DebugStoppedEvent>().FirstOrDefault(static e => e.Reason == "breakpoint");
+        Assert.Multiple(() =>
+        {
+            Assert.That(stopped, Is.Not.Null, "The subscriber did not receive the breakpoint stop.");
+            Assert.That(stopped?.ThreadId, Is.EqualTo(stop.ThreadId));
+            Assert.That(stopped?.AllThreadsStopped, Is.True);
+            Assert.That(events.OfType<DebugTerminatedEvent>(), Is.Not.Empty, "Disconnect should end with 'terminated'.");
+        });
+    }
+
+    [Test]
     public async Task ConditionalBreakpointStopsOnlyWhenTheConditionHolds()
     {
         const int Divisor = 7;

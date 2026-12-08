@@ -183,6 +183,97 @@ public sealed class DapDebugSessionServiceTests
         });
     }
 
+    [Test]
+    public async Task ReadEventsTranslatesEveryAdapterEventInOrder()
+    {
+        var client = new RecordingDebugAdapterClient(
+            AdapterEvent(1, "thread", """{"reason":"started","threadId":11}"""),
+            AdapterEvent(2, "output", """{"category":"stdout","output":"hello\n"}"""),
+            AdapterEvent(3, "module", """{"reason":"new","module":{"id":"m1","name":"App.dll"}}"""),
+            AdapterEvent(4, "stopped", """{"reason":"breakpoint","threadId":11,"allThreadsStopped":true,"hitBreakpointIds":[3]}"""),
+            AdapterEvent(5, "continued", """{"threadId":11,"allThreadsContinued":true}"""),
+            AdapterEvent(6, "breakpoint", """{"reason":"changed","breakpoint":{"id":3,"verified":true,"line":16}}"""),
+            AdapterEvent(7, "exited", """{"exitCode":0}"""),
+            AdapterEvent(8, "terminated", "{}"));
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var events = new List<DebugSessionEvent>();
+        await foreach (var sessionEvent in session.ReadEventsAsync(timeout.Token))
+        {
+            events.Add(sessionEvent);
+        }
+
+        Assert.That(events, Has.Count.EqualTo(8));
+        var stopped = (DebugStoppedEvent)events[3];
+        Assert.Multiple(() =>
+        {
+            Assert.That(events[0], Is.EqualTo(new DebugThreadEvent(11, "started")));
+            Assert.That(events[1], Is.EqualTo(new DebugOutputEvent("stdout", "hello\n")));
+            Assert.That(events[2], Is.EqualTo(new DebugOtherEvent("module")));
+            Assert.That(stopped.ThreadId, Is.EqualTo(11));
+            Assert.That(stopped.Reason, Is.EqualTo("breakpoint"));
+            Assert.That(stopped.AllThreadsStopped, Is.True);
+            Assert.That(stopped.HitBreakpointIds.Single(), Is.EqualTo(3));
+            Assert.That(events[4], Is.EqualTo(new DebugContinuedEvent(11, AllThreadsContinued: true)));
+            Assert.That(
+                events[5],
+                Is.EqualTo(new DebugBreakpointChangedEvent("changed", new DebugBreakpoint(3, true, 16))));
+            Assert.That(events[6], Is.EqualTo(new DebugExitedEvent(0)));
+            Assert.That(events[7], Is.EqualTo(new DebugTerminatedEvent()));
+        });
+    }
+
+    [Test]
+    public async Task WaitForStopAndEventListenerBothReceiveTheSameStop()
+    {
+        var client = new RecordingDebugAdapterClient(
+            AdapterEvent(1, "thread", """{"reason":"started","threadId":11}"""),
+            AdapterEvent(2, "stopped", """{"reason":"step","threadId":11}"""));
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        // Before the event pump existed, a second reader would have taken events away from the first.
+        var listener = session.ReadEventsAsync(timeout.Token);
+        var stop = await session.WaitForStopAsync(timeout.Token);
+        var events = new List<DebugSessionEvent>();
+        await foreach (var sessionEvent in listener)
+        {
+            events.Add(sessionEvent);
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(stop.IsSuccess, Is.True);
+            Assert.That(stop.Value!.ThreadId, Is.EqualTo(11));
+            Assert.That(stop.Value.Reason, Is.EqualTo("step"));
+            Assert.That(events.OfType<DebugThreadEvent>().Single().ThreadId, Is.EqualTo(11));
+            Assert.That(events.OfType<DebugStoppedEvent>().Single().ThreadId, Is.EqualTo(11));
+        });
+    }
+
+    private static DapProtocolMessage AdapterEvent(int sequence, string eventName, string body) =>
+        new(
+            sequence,
+            DapProtocolMessageKind.Event,
+            Command: null,
+            EventName: eventName,
+            RequestSequence: null,
+            Success: null,
+            Payload: $$"""{"seq":{{sequence}},"type":"event","event":"{{eventName}}","body":{{body}}}""");
+
     private sealed class SuccessfulLocator : IDebugAdapterLocator
     {
         public Result<DebugAdapterDescriptor> Locate() =>
