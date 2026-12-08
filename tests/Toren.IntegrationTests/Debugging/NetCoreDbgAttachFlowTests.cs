@@ -1,0 +1,270 @@
+using System.Globalization;
+using NUnit.Framework;
+using Toren.Debugging.Contracts;
+using Toren.Debugging.Models;
+using Toren.IntegrationTests.Debugging.Infrastructure;
+
+namespace Toren.IntegrationTests.Debugging;
+
+/// <summary>
+/// Runs Toren's real DAP session code against a real netcoredbg and a real .NET process.
+/// The first test is a characterization test: it records what actually happens on the wire
+/// today, so changes to the attach sequence are based on observed behavior, not assumptions.
+/// </summary>
+[TestFixture]
+[Category("Integration")]
+[NonParallelizable]
+public sealed class NetCoreDbgAttachFlowTests
+{
+    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(60);
+
+    private string _debuggeeAssembly = string.Empty;
+    private string _sourcePath = string.Empty;
+    private int _loopLine;
+
+    [OneTimeSetUp]
+    public async Task BuildDebuggeeAsync()
+    {
+        if (!IntegrationDebugAdapter.IsInstalled)
+        {
+            Assert.Ignore("netcoredbg was not found. Set TOREN_NETCOREDBG_PATH or add netcoredbg to PATH.");
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        _debuggeeAssembly = await DebuggeeBuild.EnsureBuiltAsync(timeout.Token);
+        _sourcePath = RepositoryPaths.DebuggeeProgram;
+        _loopLine = SourceMarkers.FindLine(_sourcePath, "loop");
+    }
+
+    [Test]
+    public async Task AttachRecordsTheConfigurationSequenceOnTheWire()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        // This is the order the app uses today: attach first, breakpoints afterwards.
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine)],
+            timeout.Token);
+        var disconnected = await session.DisconnectAsync(timeout.Token);
+
+        var entries = log.Snapshot();
+        TestContext.Out.WriteLine("DAP messages, in wire order:");
+        TestContext.Out.WriteLine(log.Format());
+        TestContext.Out.WriteLine(DescribeConfigurationSequence(entries));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+            Assert.That(disconnected.IsSuccess, Is.True, () => disconnected.Error.Message);
+            Assert.That(entries[0].Name, Is.EqualTo("initialize"), "initialize must be the first request.");
+            Assert.That(
+                IndexOf(entries, DapWireDirection.ToAdapter, "configurationDone"),
+                Is.LessThan(IndexOf(entries, DapWireDirection.ToAdapter, "setBreakpoints")),
+                "Characterization of the current code: configurationDone is sent before any breakpoints. "
+                + "If this fails, the attach sequence was changed; update this test on purpose.");
+        });
+    }
+
+    [Test]
+    public async Task BreakpointSetAfterAttachIsHitWithStackLocalsAndEvaluation()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine)],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+        TestContext.Out.WriteLine($"Breakpoint verified by adapter: {breakpoints.Value![0].Verified}");
+
+        var stop = await WaitForBreakpointStopAsync(session, timeout.Token);
+        var stack = await session.GetStackTraceAsync(stop.ThreadId, timeout.Token);
+        Assert.That(stack.IsSuccess, Is.True, () => DescribeFailure(stack.Error.Message, log, "stackTrace"));
+        var topFrame = stack.Value![0];
+
+        var variableNames = await GetLocalNamesAsync(session, topFrame.Id, timeout.Token);
+        var counter = await EvaluateCounterAsync(session, topFrame.Id, timeout.Token);
+
+        TestContext.Out.WriteLine(log.Format());
+        Assert.Multiple(() =>
+        {
+            Assert.That(Path.GetFileName(topFrame.SourcePath), Is.EqualTo("Program.cs"));
+            Assert.That(topFrame.Line, Is.EqualTo(_loopLine));
+            Assert.That(variableNames, Does.Contain("counter"));
+            Assert.That(counter, Is.GreaterThan(0));
+        });
+
+        await ReleaseAsync(session, stop.ThreadId, timeout.Token);
+    }
+
+    [Test]
+    public async Task ConditionalBreakpointStopsOnlyWhenTheConditionHolds()
+    {
+        const int Divisor = 7;
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine, $"counter % {Divisor} == 0")],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+
+        var first = await StopAndReadCounterAsync(session, log, timeout.Token);
+        Assert.That(
+            (await session.ContinueAsync(first.ThreadId, timeout.Token)).IsSuccess,
+            Is.True);
+        var second = await StopAndReadCounterAsync(session, log, timeout.Token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(first.Counter % Divisor, Is.Zero);
+            Assert.That(second.Counter - first.Counter, Is.EqualTo(Divisor));
+        });
+
+        await ReleaseAsync(session, second.ThreadId, timeout.Token);
+    }
+
+    private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(
+        IDebugSession session,
+        CancellationToken cancellationToken)
+    {
+        // An adapter may report other stops first (for example "entry" or "pause").
+        // Those are logged and resumed, so the test waits for the breakpoint itself.
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var stop = await session.WaitForStopAsync(cancellationToken);
+            Assert.That(stop.IsSuccess, Is.True, () => stop.Error.Message);
+            if (stop.Value!.Reason == "breakpoint")
+            {
+                return stop.Value;
+            }
+
+            TestContext.Out.WriteLine($"Ignoring stop '{stop.Value.Reason}' on thread {stop.Value.ThreadId}.");
+            await session.ContinueAsync(stop.Value.ThreadId, cancellationToken);
+        }
+
+        Assert.Fail("The debuggee never stopped on the breakpoint.");
+        throw new InvalidOperationException("Unreachable.");
+    }
+
+    private static async Task<(int ThreadId, int Counter)> StopAndReadCounterAsync(
+        IDebugSession session,
+        DapWireLog log,
+        CancellationToken cancellationToken)
+    {
+        var stop = await WaitForBreakpointStopAsync(session, cancellationToken);
+        var stack = await session.GetStackTraceAsync(stop.ThreadId, cancellationToken);
+        Assert.That(stack.IsSuccess, Is.True, () => DescribeFailure(stack.Error.Message, log, "stackTrace"));
+        var counter = await EvaluateCounterAsync(session, stack.Value![0].Id, cancellationToken);
+        return (stop.ThreadId, counter);
+    }
+
+    private static async Task<List<string>> GetLocalNamesAsync(
+        IDebugSession session,
+        int frameId,
+        CancellationToken cancellationToken)
+    {
+        var scopes = await session.GetScopesAsync(frameId, cancellationToken);
+        Assert.That(scopes.IsSuccess, Is.True, () => scopes.Error.Message);
+
+        var names = new List<string>();
+        foreach (var scope in scopes.Value!.Where(static scope => scope.VariablesReference > 0))
+        {
+            var variables = await session.GetVariablesAsync(scope.VariablesReference, cancellationToken);
+            Assert.That(variables.IsSuccess, Is.True, () => variables.Error.Message);
+            names.AddRange(variables.Value!.Select(static variable => variable.Name));
+        }
+
+        return names;
+    }
+
+    private static async Task<int> EvaluateCounterAsync(
+        IDebugSession session,
+        int frameId,
+        CancellationToken cancellationToken)
+    {
+        var evaluation = await session.EvaluateAsync(
+            "counter",
+            frameId,
+            DebugEvaluationContext.Watch,
+            cancellationToken);
+        Assert.That(evaluation.IsSuccess, Is.True, () => evaluation.Error.Message);
+        Assert.That(
+            int.TryParse(evaluation.Value!.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var counter),
+            Is.True,
+            $"Expected an integer, got '{evaluation.Value.Value}'.");
+        return counter;
+    }
+
+    private static async Task ReleaseAsync(IDebugSession session, int threadId, CancellationToken cancellationToken)
+    {
+        // Remove breakpoints and let the debuggee run before detaching, so it is never left frozen.
+        await session.SetBreakpointsAsync(RepositoryPaths.DebuggeeProgram, [], cancellationToken);
+        await session.ContinueAsync(threadId, cancellationToken);
+        await session.DisconnectAsync(cancellationToken);
+    }
+
+    private static string DescribeFailure(string message, DapWireLog log, string command) =>
+        $"{message}{Environment.NewLine}Raw '{command}' response from the adapter:{Environment.NewLine}"
+        + log.LastBody(DapWireDirection.FromAdapter, command);
+
+    private static int IndexOf(IReadOnlyList<DapWireEntry> entries, DapWireDirection direction, string name)
+    {
+        for (var index = 0; index < entries.Count; index++)
+        {
+            if (entries[index].Direction == direction && entries[index].Name == name)
+            {
+                return index;
+            }
+        }
+
+        return int.MaxValue;
+    }
+
+    private static string DescribeConfigurationSequence(IReadOnlyList<DapWireEntry> entries)
+    {
+        var initialized = IndexOf(entries, DapWireDirection.FromAdapter, "initialized");
+        var attach = IndexOf(entries, DapWireDirection.ToAdapter, "attach");
+        var configurationDone = IndexOf(entries, DapWireDirection.ToAdapter, "configurationDone");
+        var setBreakpoints = IndexOf(entries, DapWireDirection.ToAdapter, "setBreakpoints");
+
+        static string Position(int index) => index == int.MaxValue ? "never" : $"#{index + 1}";
+
+        return string.Join(
+            Environment.NewLine,
+            "",
+            "Summary:",
+            $"  'initialized' event from adapter: {Position(initialized)}",
+            $"  'attach' request:                 {Position(attach)}",
+            $"  'configurationDone' request:      {Position(configurationDone)}",
+            $"  first 'setBreakpoints' request:   {Position(setBreakpoints)}",
+            initialized == int.MaxValue
+                ? "  -> The adapter never sent 'initialized'."
+                : initialized < configurationDone
+                    ? "  -> 'initialized' arrived before configurationDone, so breakpoints could have been sent in between."
+                    : "  -> 'initialized' arrived after configurationDone.");
+    }
+}

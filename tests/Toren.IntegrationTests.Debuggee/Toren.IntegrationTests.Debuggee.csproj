@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Small program that the integration tests start and attach netcoredbg to.
+    It is built on demand by the tests (see DebuggeeBuild), so it is not part of Toren.slnx.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Optimize>false</Optimize>
+    <DebugType>portable</DebugType>
+    <!-- Keep real source paths in the PDB so breakpoints can use the file path on disk, also on CI. -->
+    <ContinuousIntegrationBuild>false</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

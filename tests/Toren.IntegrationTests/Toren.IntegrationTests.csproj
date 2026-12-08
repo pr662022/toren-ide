@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Integration tests that talk to real external tools (for now: netcoredbg).
+    Tests are skipped when the tool is not installed, so the build never fails because of it.
+    Run only these tests with "dotnet test tests/Toren.IntegrationTests".
+    To skip them, filter out the test category "Integration" (see the filter option of dotnet test).
+  -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="NUnit" />
+    <PackageReference Include="NUnit3TestAdapter" PrivateAssets="all" />
+    <PackageReference Include="NUnit.Analyzers" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Toren.Core/Toren.Core.csproj" />
+    <ProjectReference Include="../../src/Toren.Debugging/Toren.Debugging.csproj" />
+  </ItemGroup>
+</Project>
