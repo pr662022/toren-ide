@@ -119,6 +119,70 @@ public sealed class DapDebugSessionServiceTests
         });
     }
 
+    [Test]
+    public async Task AttachReadsAdapterCapabilitiesFromInitializeResponse()
+    {
+        var client = new RecordingDebugAdapterClient
+        {
+            InitializeBody = """
+                {
+                  "supportsConditionalBreakpoints": true,
+                  "supportsHitConditionalBreakpoints": true,
+                  "supportsExceptionInfoRequest": true,
+                  "supportsLogPoints": false,
+                  "exceptionBreakpointFilters": [
+                    { "filter": "all", "label": "All exceptions" },
+                    { "filter": "user-unhandled", "label": "User-unhandled", "default": true },
+                    { "label": "missing filter id is ignored" }
+                  ]
+                }
+                """,
+        };
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+
+        var attached = await service.AttachAsync(42);
+
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+        var capabilities = session.Capabilities;
+        Assert.Multiple(() =>
+        {
+            Assert.That(capabilities.SupportsConditionalBreakpoints, Is.True);
+            Assert.That(capabilities.SupportsHitConditionalBreakpoints, Is.True);
+            Assert.That(capabilities.SupportsExceptionInfoRequest, Is.True);
+            Assert.That(capabilities.SupportsLogPoints, Is.False);
+            Assert.That(capabilities.SupportsRestartRequest, Is.False, "Missing capabilities mean unsupported.");
+            Assert.That(capabilities.ExceptionFilters, Is.EqualTo(new[]
+            {
+                new DebugExceptionFilter("all", "All exceptions", IsDefault: false),
+                new DebugExceptionFilter("user-unhandled", "User-unhandled", IsDefault: true),
+            }));
+        });
+    }
+
+    [Test]
+    public async Task AttachWithoutCapabilitiesBodyTreatsEverythingAsUnsupported()
+    {
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(new RecordingDebugAdapterClient()));
+
+        var attached = await service.AttachAsync(42);
+
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.Capabilities.SupportsConditionalBreakpoints, Is.False);
+            Assert.That(session.Capabilities.SupportsHitConditionalBreakpoints, Is.False);
+            Assert.That(session.Capabilities.ExceptionFilters, Is.Empty);
+        });
+    }
+
     private sealed class SuccessfulLocator : IDebugAdapterLocator
     {
         public Result<DebugAdapterDescriptor> Locate() =>
@@ -165,6 +229,9 @@ public sealed class DapDebugSessionServiceTests
 
         public bool IsDisposed { get; private set; }
 
+        /// <summary>Optional JSON object returned as the body of the "initialize" response.</summary>
+        public string? InitializeBody { get; init; }
+
         public Task<Result<DapProtocolMessage>> SendRequestAsync(
             string command,
             object? arguments = null,
@@ -173,6 +240,9 @@ public sealed class DapDebugSessionServiceTests
             cancellationToken.ThrowIfCancellationRequested();
             Commands.Add(command);
             Arguments.Add(arguments is null ? string.Empty : JsonSerializer.Serialize(arguments));
+            var body = command == "initialize" && InitializeBody is not null
+                ? $",\"body\":{InitializeBody}"
+                : string.Empty;
             var response = new DapProtocolMessage(
                 Commands.Count + 100,
                 DapProtocolMessageKind.Response,
@@ -181,7 +251,7 @@ public sealed class DapDebugSessionServiceTests
                 RequestSequence: Commands.Count,
                 Success: true,
                 Payload: $$"""
-                    {"seq":{{Commands.Count + 100}},"type":"response","request_seq":{{Commands.Count}},"success":true,"command":"{{command}}"}
+                    {"seq":{{Commands.Count + 100}},"type":"response","request_seq":{{Commands.Count}},"success":true,"command":"{{command}}"{{body}}}
                     """);
             return Task.FromResult(Result.Success(response));
         }

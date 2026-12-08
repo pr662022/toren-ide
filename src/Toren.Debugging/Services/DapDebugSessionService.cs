@@ -82,7 +82,8 @@ public sealed class DapDebugSessionService(
                 return await DisposeWithFailureAsync(client, configurationDone.Error).ConfigureAwait(false);
             }
 
-            return Result.Success<IDebugSession>(new DapDebugSession(processId, client));
+            var capabilities = DapDebugCapabilitiesParser.ParseInitializeResponse(initialize.Value!.Payload);
+            return Result.Success<IDebugSession>(new DapDebugSession(processId, client, capabilities));
         }
         catch (OperationCanceledException)
         {
@@ -99,7 +100,10 @@ public sealed class DapDebugSessionService(
         return Result.Failure<IDebugSession>(error);
     }
 
-    private sealed class DapDebugSession(int processId, IDebugAdapterClient client) : IDebugSession
+    private sealed class DapDebugSession(
+        int processId,
+        IDebugAdapterClient client,
+        DebugCapabilities capabilities) : IDebugSession
     {
         private const string EndedBeforeStopErrorCode = "debug.session.ended-before-stop";
         private const string InvalidBreakpointResponseErrorCode = "debug.session.invalid-breakpoints";
@@ -110,6 +114,8 @@ public sealed class DapDebugSessionService(
         private int _disposeState;
 
         public int ProcessId { get; } = processId;
+
+        public DebugCapabilities Capabilities { get; } = capabilities;
 
         public async Task<Result<DebugStopInfo>> WaitForStopAsync(
             CancellationToken cancellationToken = default)

@@ -7,6 +7,12 @@ public interface IDebugSession : IAsyncDisposable
 {
     int ProcessId { get; }
 
+    /// <summary>
+    /// Features the adapter reported in its "initialize" response.
+    /// The default keeps simple test doubles compiling; real sessions override it.
+    /// </summary>
+    DebugCapabilities Capabilities => DebugCapabilities.None;
+
     Task<Result<DebugStopInfo>> WaitForStopAsync(CancellationToken cancellationToken = default);
 
     Task<Result<IReadOnlyList<DebugBreakpoint>>> SetBreakpointsAsync(
