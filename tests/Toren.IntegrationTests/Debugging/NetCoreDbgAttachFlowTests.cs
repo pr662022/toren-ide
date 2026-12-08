@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using NUnit.Framework;
 using Toren.Debugging.Contracts;
 using Toren.Debugging.Models;
@@ -17,6 +18,7 @@ namespace Toren.IntegrationTests.Debugging;
 public sealed class NetCoreDbgAttachFlowTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(60);
+    private static readonly string[] NetCoreDbgExceptionFilters = ["all", "user-unhandled"];
 
     private string _debuggeeAssembly = string.Empty;
     private string _sourcePath = string.Empty;
@@ -75,6 +77,44 @@ public sealed class NetCoreDbgAttachFlowTests
     }
 
     [Test]
+    public async Task AdapterReportsItsCapabilities()
+    {
+        // Characterization: lists what this netcoredbg version says it supports
+        // (hit conditions, log points, exception filters, ...) before we build on it.
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+        var capabilities = session.Capabilities;
+        await session.DisconnectAsync(timeout.Token);
+
+        var description = string.Join(
+            Environment.NewLine,
+            "Capabilities from the 'initialize' response:",
+            DescribeCapabilities(log.LastBody(DapWireDirection.FromAdapter, "initialize")),
+            "Capabilities from the 'capabilities' event:",
+            DescribeCapabilities(log.LastBody(DapWireDirection.FromAdapter, "capabilities")));
+        TestContext.Out.WriteLine(description);
+
+        // What Toren itself understood. These document netcoredbg 3.x; if a newer version adds
+        // hit conditions, the hit-count feature can switch from Toren's own counting to the adapter.
+        Assert.Multiple(() =>
+        {
+            Assert.That(description, Does.Contain("supports"), "The adapter reported no capabilities at all.");
+            Assert.That(capabilities.SupportsConditionalBreakpoints, Is.True);
+            Assert.That(capabilities.SupportsHitConditionalBreakpoints, Is.False);
+            Assert.That(capabilities.SupportsExceptionInfoRequest, Is.True);
+            Assert.That(
+                capabilities.ExceptionFilters.Select(static filter => filter.Filter),
+                Is.EquivalentTo(NetCoreDbgExceptionFilters));
+        });
+    }
+
+    [Test]
     public async Task BreakpointSetAfterAttachIsHitWithStackLocalsAndEvaluation()
     {
         using var timeout = new CancellationTokenSource(TestTimeout);
@@ -102,6 +142,11 @@ public sealed class NetCoreDbgAttachFlowTests
         var counter = await EvaluateCounterAsync(session, topFrame.Id, timeout.Token);
 
         TestContext.Out.WriteLine(log.Format());
+        // Needed for hit counting: does netcoredbg say which breakpoint was hit (hitBreakpointIds)?
+        TestContext.Out.WriteLine("Raw 'stopped' event:");
+        TestContext.Out.WriteLine(log.LastBody(DapWireDirection.FromAdapter, "stopped"));
+        TestContext.Out.WriteLine("Raw 'setBreakpoints' response:");
+        TestContext.Out.WriteLine(log.LastBody(DapWireDirection.FromAdapter, "setBreakpoints"));
         Assert.Multiple(() =>
         {
             Assert.That(Path.GetFileName(topFrame.SourcePath), Is.EqualTo("Program.cs"));
@@ -225,6 +270,32 @@ public sealed class NetCoreDbgAttachFlowTests
         await session.SetBreakpointsAsync(RepositoryPaths.DebuggeeProgram, [], cancellationToken);
         await session.ContinueAsync(threadId, cancellationToken);
         await session.DisconnectAsync(cancellationToken);
+    }
+
+    private static string DescribeCapabilities(string json)
+    {
+        if (!json.StartsWith('{'))
+        {
+            return $"  {json}";
+        }
+
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("body", out var body) || body.ValueKind != JsonValueKind.Object)
+        {
+            return "  (no body)";
+        }
+
+        // The initialize response carries capabilities directly in "body";
+        // the "capabilities" event wraps them in "body.capabilities".
+        var capabilities = body.TryGetProperty("capabilities", out var nested) && nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : body;
+        return string.Join(
+            Environment.NewLine,
+            capabilities
+                .EnumerateObject()
+                .OrderBy(static property => property.Name, StringComparer.Ordinal)
+                .Select(static property => $"  {property.Name} = {property.Value.GetRawText()}"));
     }
 
     private static string DescribeFailure(string message, DapWireLog log, string command) =>
