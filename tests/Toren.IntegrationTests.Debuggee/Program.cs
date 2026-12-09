@@ -5,6 +5,9 @@ using System.Diagnostics;
 
 // Runs exactly once, immediately at start-up: only a breakpoint set before the program runs can hit it.
 Console.WriteLine("STARTING"); // BREAKPOINT:startup
+Console.WriteLine($"ARGS {string.Join(' ', args)}");
+Console.WriteLine($"PROFILE {Environment.GetEnvironmentVariable("TOREN_PROFILE") ?? "-"}");
+Console.WriteLine($"CWD {Environment.CurrentDirectory}");
 
 // A second, named thread so tests can check that every thread is listed and inspectable.
 var worker = new Thread(static () =>

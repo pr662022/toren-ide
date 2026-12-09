@@ -1,7 +1,10 @@
 using System.Globalization;
 using NUnit.Framework;
 using Toren.Debugging.Models;
+using Toren.DotNet.Execution.Adapters;
+using Toren.DotNet.Execution.Services;
 using Toren.IntegrationTests.Debugging.Infrastructure;
+using Toren.Platform.Execution.Adapters;
 
 namespace Toren.IntegrationTests.Debugging;
 
@@ -154,6 +157,74 @@ public sealed class NetCoreDbgLaunchTests
         {
             await session.StopAsync(timeout.Token);
         }
+    }
+
+    [Test]
+    public async Task LaunchProfileArgumentsEnvironmentAndWorkingDirectoryReachTheProgram()
+    {
+        // The whole per-project path: launchSettings.json profile -> MSBuild TargetPath -> launch plan
+        // -> netcoredbg launch. This is what Start Debugging in the app does after building.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        await DebuggeeBuild.EnsureBuiltInPlaceAsync(timeout.Token);
+        var projectPath = RepositoryPaths.DebuggeeProject;
+
+        var profiles = await new FileDotNetLaunchProfileProvider().GetProfilesAsync(projectPath, timeout.Token);
+        Assert.That(profiles.IsSuccess, Is.True, () => profiles.Error.Message);
+        var profile = profiles.Value!.Single(static candidate => candidate.Name == "Toren debug");
+        var target = await new MsBuildDotNetLaunchTargetResolver(new SystemProcessRunner())
+            .ResolveAsync(projectPath, "Debug", targetFramework: null, timeout.Token);
+        Assert.That(target.IsSuccess, Is.True, () => target.Error.Message);
+        var plan = DotNetLaunchPlanner.Create(target.Value!, profile, DotNetHost.Path);
+        TestContext.Out.WriteLine($"TargetPath: {target.Value!.AssemblyPath} (exists: {File.Exists(target.Value.AssemblyPath)})");
+        TestContext.Out.WriteLine($"Plan: {plan.Program} {string.Join(' ', plan.Arguments)}  (cwd {plan.WorkingDirectory})");
+
+        var launched = await IntegrationDebugAdapter
+            .CreateSessionService(new DapWireLog())
+            .LaunchAsync(
+                new DebugLaunchRequest(plan.Program, plan.Arguments, plan.WorkingDirectory, plan.EnvironmentVariables),
+                DebugSessionConfiguration.Empty,
+                timeout.Token);
+        Assert.That(launched.IsSuccess, Is.True, () => launched.Error.Message);
+        await using var session = launched.Value!;
+
+        try
+        {
+            var output = await ReadOutputUntilAsync(session, "READY ", timeout.Token);
+            TestContext.Out.WriteLine($"Program output:{Environment.NewLine}{output.Trim()}");
+            var projectDirectory = Path.GetDirectoryName(projectPath)!;
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(output, Does.Contain("ARGS --greeting Hello world"), "commandLineArgs, split like dotnet run.");
+                Assert.That(output, Does.Contain("PROFILE debug"), "environmentVariables from the profile.");
+                Assert.That(output, Does.Contain($"CWD {projectDirectory}"), "Runs in the project directory.");
+            });
+        }
+        finally
+        {
+            await session.StopAsync(timeout.Token);
+        }
+    }
+
+    private static async Task<string> ReadOutputUntilAsync(
+        Toren.Debugging.Contracts.IDebugSession session,
+        string marker,
+        CancellationToken cancellationToken)
+    {
+        var output = new System.Text.StringBuilder();
+        await foreach (var sessionEvent in session.ReadEventsAsync(cancellationToken))
+        {
+            if (sessionEvent is DebugOutputEvent { Output: var text })
+            {
+                output.Append(text);
+                if (output.ToString().Contains(marker, StringComparison.Ordinal))
+                {
+                    break;
+                }
+            }
+        }
+
+        return output.ToString();
     }
 
     private DebugLaunchRequest CreateRequest() =>

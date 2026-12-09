@@ -83,7 +83,9 @@ public sealed class FileDotNetLaunchProfileProvider : IDotNetLaunchProfileProvid
                 TryGetBoolean(property.Value, "launchBrowser"),
                 GetOptionalString(property.Value, "launchUrl"),
                 GetOptionalString(property.Value, "applicationUrl"),
-                GetEnvironmentVariables(property.Value)));
+                GetEnvironmentVariables(property.Value),
+                GetOptionalString(property.Value, "commandLineArgs"),
+                GetOptionalString(property.Value, "workingDirectory")));
         }
 
         return result;
