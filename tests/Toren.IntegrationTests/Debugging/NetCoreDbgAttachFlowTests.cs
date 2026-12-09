@@ -19,12 +19,15 @@ public sealed class NetCoreDbgAttachFlowTests
 {
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(60);
     private static readonly string[] NetCoreDbgExceptionFilters = ["all", "user-unhandled"];
+    private static readonly string[] AllExceptions = ["all"];
+    private static readonly string[] UserUnhandledExceptions = ["user-unhandled"];
 
     private string _debuggeeAssembly = string.Empty;
     private string _sourcePath = string.Empty;
     private int _loopLine;
     private int _workerLine;
     private int _sharedLine;
+    private int _throwLine;
 
     [OneTimeSetUp]
     public async Task BuildDebuggeeAsync()
@@ -40,6 +43,7 @@ public sealed class NetCoreDbgAttachFlowTests
         _loopLine = SourceMarkers.FindLine(_sourcePath, "loop");
         _workerLine = SourceMarkers.FindLine(_sourcePath, "worker");
         _sharedLine = SourceMarkers.FindLine(_sourcePath, "shared");
+        _throwLine = SourceMarkers.FindLine(_sourcePath, "throw");
     }
 
     [Test]
@@ -489,6 +493,83 @@ public sealed class NetCoreDbgAttachFlowTests
     {
         using var document = JsonDocument.Parse(body);
         return document.RootElement.GetProperty("body").GetProperty("threadId").GetInt32();
+    }
+
+    [Test]
+    public async Task AllExceptionsFilterStopsWhereTheExceptionIsThrownWithDetails()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var set = await session.SetExceptionBreakpointsAsync(AllExceptions, timeout.Token);
+        Assert.That(set.IsSuccess, Is.True, () => set.Error.Message);
+        var stop = await session.WaitForStopAsync(timeout.Token);
+        Assert.That(stop.IsSuccess, Is.True, () => stop.Error.Message);
+        var info = await session.GetExceptionInfoAsync(stop.Value!.ThreadId, timeout.Token);
+        var stack = await session.GetStackTraceAsync(stop.Value.ThreadId, timeout.Token);
+        int? topFrameLine = stack.Value is { Count: > 0 } frames ? frames[0].Line : null;
+
+        TestContext.Out.WriteLine($"Stop reason: {stop.Value.Reason}");
+        TestContext.Out.WriteLine("Raw 'exceptionInfo' response:");
+        TestContext.Out.WriteLine(log.LastBody(DapWireDirection.FromAdapter, "exceptionInfo"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(stop.Value.Reason, Is.EqualTo("exception"));
+            Assert.That(info.IsSuccess, Is.True, () => info.Error.Message);
+            Assert.That(info.Value?.DisplayType, Does.Contain("InvalidOperationException"));
+            Assert.That(info.Value?.DisplayMessage, Does.Contain("Toren test exception"));
+            Assert.That(stack.IsSuccess, Is.True, () => stack.Error.Message);
+            Assert.That(topFrameLine, Is.EqualTo(_throwLine), "Stops on the throwing line.");
+        });
+
+        await session.SetExceptionBreakpointsAsync([], timeout.Token);
+        await session.ContinueAsync(stop.Value.ThreadId, timeout.Token);
+        await session.DisconnectAsync(timeout.Token);
+    }
+
+    [Test]
+    public async Task UserUnhandledFilterIgnoresExceptionsTheProgramHandles()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(new DapWireLog())
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        // The debuggee throws every 200 ms but always catches the exception itself.
+        Assert.That((await session.SetExceptionBreakpointsAsync(UserUnhandledExceptions, timeout.Token)).IsSuccess, Is.True);
+        using (var quietPeriod = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
+        {
+            quietPeriod.CancelAfter(TimeSpan.FromSeconds(1.5));
+            try
+            {
+                var unexpected = await session.WaitForStopAsync(quietPeriod.Token);
+                Assert.Fail($"A handled exception must not stop with 'user-unhandled': {unexpected.Value}");
+            }
+            catch (OperationCanceledException) when (!timeout.IsCancellationRequested)
+            {
+                // Expected: no stop.
+            }
+        }
+
+        // Control: the same exceptions do stop with "all", so the quiet period above was meaningful.
+        Assert.That((await session.SetExceptionBreakpointsAsync(AllExceptions, timeout.Token)).IsSuccess, Is.True);
+        var stop = await session.WaitForStopAsync(timeout.Token);
+        Assert.That(stop.IsSuccess, Is.True, () => stop.Error.Message);
+        Assert.That(stop.Value!.Reason, Is.EqualTo("exception"));
+
+        await session.SetExceptionBreakpointsAsync([], timeout.Token);
+        await session.ContinueAsync(stop.Value.ThreadId, timeout.Token);
+        await session.DisconnectAsync(timeout.Token);
     }
 
     private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(

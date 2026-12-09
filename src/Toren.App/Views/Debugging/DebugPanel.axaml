@@ -16,12 +16,22 @@
   </UserControl.Styles>
   <Grid RowDefinitions="Auto,Auto,Auto,Auto,*">
     <Border Classes="panel-header">
-      <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="6" ColumnSpacing="6">
+      <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="6" ColumnSpacing="6">
         <StackPanel Orientation="Horizontal" Spacing="8"><Path Classes="shell-icon" Width="16" Height="16" Fill="{DynamicResource TorenAccentBrush}" VerticalAlignment="Center" Data="{StaticResource TorenIconDebug}" /><TextBlock Classes="panel-heading" Text="Debug" /></StackPanel>
         <Border Grid.Column="1" Classes="status-badge">
           <Grid><TextBlock Text="Attached" FontSize="10" IsVisible="{Binding IsAttached}" Foreground="{DynamicResource TorenSuccessBrush}" /><TextBlock Text="Offline" FontSize="10" Classes="muted" IsVisible="{Binding !IsAttached}" /></Grid>
         </Border>
         <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Classes="muted" Text="{Binding StatusText}" FontSize="11" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding StatusText}" />
+        <Border Grid.Row="2" Grid.ColumnSpan="2" IsVisible="{Binding HasException}" Padding="8,6" CornerRadius="4"
+                BorderBrush="{DynamicResource TorenErrorBrush}" BorderThickness="1"
+                AutomationProperties.Name="Exception details">
+          <StackPanel Spacing="2">
+            <TextBlock Text="{Binding ExceptionTypeText}" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TorenErrorBrush}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding ExceptionMessageText}" ToolTip.Tip="{Binding ExceptionMessageText}"
+                       FontSize="11" TextWrapping="Wrap" MaxLines="4" TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+        </Border>
       </Grid>
     </Border>
     <Border Grid.Row="1" Classes="panel-card" Margin="10,8,10,4">
@@ -178,7 +188,7 @@
       </TabItem>
 
       <TabItem Header="Breakpoints">
-        <Grid RowDefinitions="Auto,*">
+        <Grid RowDefinitions="Auto,Auto,*">
           <Grid Grid.Row="0" Margin="10,8" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
             <TextBox Grid.Column="0" PlaceholderText="Optional condition"
                      Text="{Binding BreakpointCondition, Mode=TwoWay}"
@@ -190,7 +200,17 @@
             <Button Grid.Row="2" Classes="primary-action compact-action icon-add" Content="Add at Caret"
                     Click="AddBreakpoint_OnClick" AutomationProperties.Name="Add breakpoint at caret" />
           </Grid>
-          <ListBox Grid.Row="1" ItemsSource="{Binding Breakpoints}">
+          <StackPanel Grid.Row="1" Margin="10,0,10,6" Spacing="2" IsVisible="{Binding HasExceptionFilters}">
+            <TextBlock Classes="field-label" Text="Break on exceptions" />
+            <ItemsControl ItemsSource="{Binding ExceptionFilters}" AutomationProperties.Name="Exception breakpoints">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="debugvm:DebugExceptionFilterItemViewModel">
+                  <CheckBox Content="{Binding Label}" IsChecked="{Binding IsEnabled, Mode=TwoWay}" FontSize="11" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+          <ListBox Grid.Row="2" ItemsSource="{Binding Breakpoints}">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="debugvm:DebugBreakpointItemViewModel">
                 <Grid Margin="8,3" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8">

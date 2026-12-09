@@ -157,11 +157,13 @@ internal sealed class DebugSessionController
             return;
         }
 
-        // Breakpoints are sent once per new session, not on every stop/continue state change.
+        // Breakpoints and exception filters are sent once per new session,
+        // not on every stop/continue state change.
         if (!_wasAttached)
         {
             _wasAttached = true;
             _ = _viewModel.ApplyAllBreakpointsAsync();
+            _ = _viewModel.ApplyExceptionFiltersAsync();
         }
     }
 
@@ -173,7 +175,7 @@ internal sealed class DebugSessionController
             return;
         }
 
-        await _viewModel.RefreshStoppedStateAsync(stop.ThreadId).ConfigureAwait(true);
+        await _viewModel.RefreshStoppedStateAsync(stop.ThreadId, stop.Reason).ConfigureAwait(true);
         if (_detached)
         {
             return;

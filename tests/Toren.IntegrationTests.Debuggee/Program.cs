@@ -33,6 +33,31 @@ for (var index = 1; index <= 2; index++)
     }.Start();
 }
 
+// A thread that throws and catches an exception every 200 ms, for exception breakpoints.
+// The exception is handled in user code, so only the "all" (first-chance) filter should stop on it.
+new Thread(static () =>
+{
+    var attempt = 0;
+    while (true)
+    {
+        attempt++;
+        try
+        {
+            ExceptionWork.Throw(attempt);
+        }
+        catch (InvalidOperationException)
+        {
+            // Handled on purpose.
+        }
+
+        Thread.Sleep(200);
+    }
+})
+{
+    IsBackground = true,
+    Name = "Toren thrower",
+}.Start();
+
 Console.WriteLine($"READY {Environment.ProcessId}");
 Console.Out.Flush();
 
@@ -50,6 +75,12 @@ while (lifetime.Elapsed < TimeSpan.FromMinutes(5))
     Thread.Sleep(50);
     GC.KeepAlive(label);
     GC.KeepAlive(order);
+}
+
+internal static class ExceptionWork
+{
+    public static void Throw(int attempt) =>
+        throw new InvalidOperationException($"Toren test exception #{attempt}"); // BREAKPOINT:throw
 }
 
 internal static class SharedWork

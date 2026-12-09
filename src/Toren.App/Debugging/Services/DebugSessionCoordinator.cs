@@ -28,6 +28,9 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
 
     public int? ProcessId => _session?.ProcessId;
 
+    /// <summary>What the attached adapter supports; nothing when no session is attached.</summary>
+    public DebugCapabilities Capabilities => _session?.Capabilities ?? DebugCapabilities.None;
+
     public int? StoppedThreadId
     {
         get
@@ -110,6 +113,20 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
             session => session.SetBreakpointsAsync(sourcePath, breakpoints, cancellationToken),
             cancellationToken);
     }
+
+    public Task<Result<bool>> SetExceptionBreakpointsAsync(
+        IReadOnlyList<string> filters,
+        CancellationToken cancellationToken = default) =>
+        WithSessionAsync(
+            session => session.SetExceptionBreakpointsAsync(filters, cancellationToken),
+            cancellationToken);
+
+    public Task<Result<DebugExceptionInfo>> GetExceptionInfoAsync(
+        int threadId,
+        CancellationToken cancellationToken = default) =>
+        WithSessionAsync(
+            session => session.GetExceptionInfoAsync(threadId, cancellationToken),
+            cancellationToken);
 
     public Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(
         CancellationToken cancellationToken = default) =>

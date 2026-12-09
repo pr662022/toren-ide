@@ -140,6 +140,38 @@ public sealed class DapDebugInspectionTests
     }
 
     [Test]
+    public async Task ExceptionFiltersAreSentAndExceptionDetailsParsed()
+    {
+        var client = new InspectionClient();
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new TransportFactory(),
+            new ClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        string[] filters = ["all", "user-unhandled"];
+        var set = await session.SetExceptionBreakpointsAsync(filters);
+        var info = await session.GetExceptionInfoAsync(7);
+
+        using var sent = JsonDocument.Parse(client.Arguments["setExceptionBreakpoints"]);
+        Assert.Multiple(() =>
+        {
+            Assert.That(set.IsSuccess, Is.True);
+            Assert.That(
+                sent.RootElement.GetProperty("filters").EnumerateArray().Select(static filter => filter.GetString()),
+                Is.EqualTo(filters));
+            Assert.That(client.Arguments["exceptionInfo"], Does.Contain("\"threadId\":7"));
+            Assert.That(info.IsSuccess, Is.True);
+            Assert.That(info.Value!.DisplayType, Is.EqualTo("System.InvalidOperationException"));
+            Assert.That(info.Value.DisplayMessage, Is.EqualTo("Boom happened"));
+            Assert.That(info.Value.BreakMode, Is.EqualTo("always"));
+            Assert.That(info.Value.StackTrace, Does.Contain("Program.Main"));
+        });
+    }
+
+    [Test]
     public async Task InvalidInspectionPayloadReturnsRecoverableFailure()
     {
         var client = new InspectionClient(invalidVariables: true);
@@ -207,6 +239,19 @@ public sealed class DapDebugInspectionTests
                             line = 12,
                             column = 9,
                         },
+                    },
+                },
+                "exceptionInfo" => new
+                {
+                    exceptionId = "System.InvalidOperationException",
+                    description = "Exception thrown",
+                    breakMode = "always",
+                    details = new
+                    {
+                        message = "Boom happened",
+                        typeName = "InvalidOperationException",
+                        fullTypeName = "System.InvalidOperationException",
+                        stackTrace = "   at Program.Main()",
                     },
                 },
                 "threads" => new

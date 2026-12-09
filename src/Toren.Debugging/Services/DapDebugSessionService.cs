@@ -189,6 +189,34 @@ public sealed class DapDebugSessionService(
                     "The debug adapter ended before reporting a stopped thread."));
         }
 
+        public async Task<Result<bool>> SetExceptionBreakpointsAsync(
+            IReadOnlyList<string> filters,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(filters);
+            var response = await _client.SendRequestAsync(
+                "setExceptionBreakpoints",
+                new { filters = filters.ToArray() },
+                cancellationToken).ConfigureAwait(false);
+            return response.IsFailure
+                ? Result.Failure<bool>(response.Error)
+                : Result.Success(true);
+        }
+
+        public async Task<Result<DebugExceptionInfo>> GetExceptionInfoAsync(
+            int threadId,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threadId);
+            var response = await _client.SendRequestAsync(
+                "exceptionInfo",
+                new { threadId },
+                cancellationToken).ConfigureAwait(false);
+            return response.IsFailure
+                ? Result.Failure<DebugExceptionInfo>(response.Error)
+                : DapDebugInspectionParser.ParseExceptionInfo(response.Value!.Payload);
+        }
+
         public async Task<Result<IReadOnlyList<DebugBreakpoint>>> SetBreakpointsAsync(
             string sourcePath,
             IReadOnlyList<DebugSourceBreakpoint> breakpoints,

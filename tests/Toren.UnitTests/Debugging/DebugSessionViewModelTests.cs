@@ -289,6 +289,69 @@ public sealed class DebugSessionViewModelTests
         });
     }
 
+    [Test]
+    public async Task ExceptionFiltersFollowTheAdapterAndKeepTheUsersChoiceAcrossSessions()
+    {
+        var session = new StubSession();
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+
+        await viewModel.ApplyExceptionFiltersAsync();
+        var all = viewModel.ExceptionFilters.Single(static item => item.Filter == "all");
+        all.IsEnabled = true;
+        await WaitUntilAsync(() => session.SentExceptionFilters.Count == 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(all.Label, Is.EqualTo("All exceptions, when thrown"));
+            Assert.That(session.SentExceptionFilters[0], Is.EqualTo(UserUnhandledOnly), "Adapter default is sent first.");
+            Assert.That(session.SentExceptionFilters[1], Is.EqualTo(AllFilters), "Ticking a box sends it at once.");
+        });
+
+        // A new session (e.g. the next Debug Test) keeps the user's choice instead of the default.
+        await coordinator.DisconnectAsync();
+        viewModel.ResetSession();
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.ApplyExceptionFiltersAsync();
+
+        Assert.That(session.SentExceptionFilters[^1], Is.EqualTo(AllFilters));
+    }
+
+    [Test]
+    public async Task StopOnExceptionShowsItsTypeAndMessageUntilExecutionResumes()
+    {
+        var session = new StubSession();
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+        await coordinator.WaitForStopAsync();
+
+        await viewModel.RefreshStoppedStateAsync(7, "exception");
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.HasException, Is.True);
+            Assert.That(viewModel.ExceptionTypeText, Is.EqualTo("Exception: System.InvalidOperationException"));
+            Assert.That(viewModel.ExceptionMessageText, Is.EqualTo("Boom happened"));
+            Assert.That(viewModel.StatusText, Is.EqualTo("Paused on exception: System.InvalidOperationException"));
+        });
+
+        await viewModel.ContinueAsync();
+        Assert.That(viewModel.HasException, Is.False);
+    }
+
+    private static readonly string[] UserUnhandledOnly = ["user-unhandled"];
+    private static readonly string[] AllFilters = ["all", "user-unhandled"];
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(
@@ -314,6 +377,42 @@ public sealed class DebugSessionViewModelTests
         public List<DebugSourceBreakpoint> RequestedBreakpoints { get; } = [];
 
         public int? LastContinueThreadId { get; private set; }
+
+        public DebugCapabilities Capabilities { get; } = new(
+            SupportsConditionalBreakpoints: true,
+            SupportsHitConditionalBreakpoints: false,
+            SupportsLogPoints: false,
+            SupportsExceptionInfoRequest: true,
+            SupportsRestartRequest: false,
+            SupportsGotoTargetsRequest: false,
+            SupportsTerminateRequest: true,
+            ExceptionFilters:
+            [
+                new DebugExceptionFilter("all", "all", IsDefault: false),
+                new DebugExceptionFilter("user-unhandled", "user-unhandled", IsDefault: true),
+            ]);
+
+        /// <summary>Every list of exception filters sent, in order.</summary>
+        public List<string[]> SentExceptionFilters { get; } = [];
+
+        public Task<Result<bool>> SetExceptionBreakpointsAsync(
+            IReadOnlyList<string> filters,
+            CancellationToken cancellationToken = default)
+        {
+            SentExceptionFilters.Add([.. filters]);
+            return Task.FromResult(Result.Success(true));
+        }
+
+        public Task<Result<DebugExceptionInfo>> GetExceptionInfoAsync(
+            int threadId,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(Result.Success(new DebugExceptionInfo(
+                "System.InvalidOperationException",
+                "Exception thrown",
+                "always",
+                "System.InvalidOperationException",
+                "Boom happened",
+                null)));
 
         public Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(CancellationToken cancellationToken = default)
         {

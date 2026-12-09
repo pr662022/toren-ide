@@ -12,6 +12,45 @@ internal static class DapDebugInspectionParser
     private const string InvalidEvaluationErrorCode = "debug.session.invalid-evaluation";
     private const string InvalidGotoTargetsErrorCode = "debug.session.invalid-goto-targets";
     private const string InvalidThreadsErrorCode = "debug.session.invalid-threads";
+    private const string InvalidExceptionInfoErrorCode = "debug.session.invalid-exception-info";
+
+    public static Result<DebugExceptionInfo> ParseExceptionInfo(string payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        if (!document.RootElement.TryGetProperty("body", out var body)
+            || body.ValueKind != JsonValueKind.Object
+            || !TryGetRequiredString(body, "exceptionId", out var exceptionId))
+        {
+            return Failure<DebugExceptionInfo>(
+                InvalidExceptionInfoErrorCode,
+                "The debug adapter returned an invalid exceptionInfo response.");
+        }
+
+        string? typeName = null;
+        string? message = null;
+        string? stackTrace = null;
+        if (body.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Object)
+        {
+            typeName = GetOptionalString(details, "fullTypeName") ?? GetOptionalString(details, "typeName");
+            message = GetOptionalString(details, "message");
+            stackTrace = GetOptionalString(details, "stackTrace");
+        }
+
+        return Result.Success(new DebugExceptionInfo(
+            exceptionId!,
+            GetOptionalString(body, "description"),
+            GetOptionalString(body, "breakMode"),
+            typeName,
+            message,
+            stackTrace));
+    }
+
+    private static string? GetOptionalString(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out var property)
+        && property.ValueKind == JsonValueKind.String
+        && property.GetString() is { Length: > 0 } value
+            ? value
+            : null;
 
     public static Result<IReadOnlyList<DebugThread>> ParseThreads(string payload)
     {

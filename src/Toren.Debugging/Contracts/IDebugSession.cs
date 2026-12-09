@@ -25,6 +25,22 @@ public interface IDebugSession : IAsyncDisposable
     IAsyncEnumerable<DebugSessionEvent> ReadEventsAsync(CancellationToken cancellationToken = default) =>
         NoDebugSessionEvents.ReadAsync(cancellationToken);
 
+    /// <summary>
+    /// Enables exception breakpoints by filter id (see <see cref="DebugCapabilities.ExceptionFilters"/>);
+    /// an empty list disables them. Implementations without exception breakpoints ignore the call.
+    /// </summary>
+    Task<Result<bool>> SetExceptionBreakpointsAsync(
+        IReadOnlyList<string> filters,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Success(true));
+
+    /// <summary>Details of the exception a thread stopped on.</summary>
+    Task<Result<DebugExceptionInfo>> GetExceptionInfoAsync(
+        int threadId,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Failure<DebugExceptionInfo>(
+            OperationError.Create("debug.session.exception-info-unsupported", "This debugger cannot describe exceptions.")));
+
     Task<Result<IReadOnlyList<DebugBreakpoint>>> SetBreakpointsAsync(
         string sourcePath,
         IReadOnlyList<DebugSourceBreakpoint> breakpoints,

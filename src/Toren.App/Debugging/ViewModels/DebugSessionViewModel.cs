@@ -40,7 +40,26 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     [ObservableProperty]
     private string _breakpointHitCondition = string.Empty;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasException))]
+    [NotifyPropertyChangedFor(nameof(ExceptionTypeText))]
+    [NotifyPropertyChangedFor(nameof(ExceptionMessageText))]
+    private DebugExceptionInfo? _currentException;
+
+    // The user's exception filter choices, kept across debug sessions.
+    private readonly Dictionary<string, bool> _exceptionFilterChoices = new(StringComparer.Ordinal);
+
     public ObservableCollection<DebugThreadItemViewModel> Threads { get; } = new();
+
+    public ObservableCollection<DebugExceptionFilterItemViewModel> ExceptionFilters { get; } = new();
+
+    public bool HasExceptionFilters => ExceptionFilters.Count > 0;
+
+    public bool HasException => CurrentException is not null;
+
+    public string? ExceptionTypeText => CurrentException is null ? null : $"Exception: {CurrentException.DisplayType}";
+
+    public string? ExceptionMessageText => CurrentException?.DisplayMessage;
 
     public ObservableCollection<DebugStackFrame> StackFrames { get; } = new();
 
@@ -108,16 +127,20 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         _lastThreadId = stopped.Value!.ThreadId;
-        await RefreshStoppedStateAsync(stopped.Value.ThreadId, cancellationToken).ConfigureAwait(true);
+        await RefreshStoppedStateAsync(stopped.Value.ThreadId, stopped.Value.Reason, cancellationToken)
+            .ConfigureAwait(true);
         return stopped;
     }
 
+    /// <param name="reason">Why the debuggee stopped; "exception" also loads the exception details.</param>
     public async Task RefreshStoppedStateAsync(
         int threadId,
+        string? reason = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threadId);
         _lastThreadId = threadId;
+        CurrentException = null;
         Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
@@ -150,9 +173,84 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         StatusText = StackFrames.Count > 0
             ? $"Paused: {StackFrames[0].Name}"
             : $"Paused on thread {threadId}.";
+
+        if (string.Equals(reason, "exception", StringComparison.Ordinal)
+            && _coordinator.Capabilities.SupportsExceptionInfoRequest)
+        {
+            var exception = await _coordinator.GetExceptionInfoAsync(threadId, cancellationToken).ConfigureAwait(true);
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
+
+            if (exception.IsSuccess)
+            {
+                CurrentException = exception.Value;
+                StatusText = $"Paused on exception: {exception.Value!.DisplayType}";
+            }
+        }
+
         NotifyCollectionProperties();
         NotifyStateProperties();
     }
+
+    /// <summary>
+    /// Rebuilds the "break on exceptions" choices from what the attached adapter offers, keeps the
+    /// user's earlier choices (or the adapter's defaults) and sends them to the adapter.
+    /// </summary>
+    public async Task ApplyExceptionFiltersAsync(CancellationToken cancellationToken = default)
+    {
+        ExceptionFilters.Clear();
+        foreach (var filter in _coordinator.Capabilities.ExceptionFilters)
+        {
+            var isEnabled = _exceptionFilterChoices.TryGetValue(filter.Filter, out var chosen)
+                ? chosen
+                : filter.IsDefault;
+            DebugExceptionFilterItemViewModel? item = null;
+            item = new DebugExceptionFilterItemViewModel(
+                filter.Filter,
+                DescribeExceptionFilter(filter),
+                isEnabled,
+                () =>
+                {
+                    _exceptionFilterChoices[item!.Filter] = item.IsEnabled;
+                    return SendExceptionFiltersAsync(CancellationToken.None);
+                });
+            ExceptionFilters.Add(item);
+        }
+
+        OnPropertyChanged(nameof(HasExceptionFilters));
+        if (ExceptionFilters.Count > 0)
+        {
+            await SendExceptionFiltersAsync(cancellationToken).ConfigureAwait(true);
+        }
+    }
+
+    private async Task SendExceptionFiltersAsync(CancellationToken cancellationToken)
+    {
+        if (!IsAttached)
+        {
+            return;
+        }
+
+        var enabled = ExceptionFilters
+            .Where(static item => item.IsEnabled)
+            .Select(static item => item.Filter)
+            .ToArray();
+        var result = await _coordinator.SetExceptionBreakpointsAsync(enabled, cancellationToken).ConfigureAwait(true);
+        if (result.IsFailure)
+        {
+            StatusText = result.Error.Message;
+        }
+    }
+
+    private static string DescribeExceptionFilter(DebugExceptionFilter filter) => filter.Filter switch
+    {
+        // netcoredbg labels its filters with their ids; give the two it offers readable names.
+        "all" when filter.Label == filter.Filter => "All exceptions, when thrown",
+        "user-unhandled" when filter.Label == filter.Filter => "Exceptions not handled by user code",
+        _ => filter.Label,
+    };
 
     /// <summary>
     /// Shows another paused thread: its call stack, locals and watches. Step and Continue then act on it.
@@ -498,6 +596,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     public void ResetSession()
     {
         ClearPausedState();
+        ExceptionFilters.Clear();
+        OnPropertyChanged(nameof(HasExceptionFilters));
         _lastThreadId = 0;
         StatusText = "No debug session.";
         foreach (var watch in Watches)
@@ -679,6 +779,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     private void ClearPausedState()
     {
         _refreshGeneration++;
+        CurrentException = null;
         Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
