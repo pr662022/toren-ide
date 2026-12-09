@@ -27,10 +27,7 @@ public sealed class NetCoreDbgLaunchTests
     [OneTimeSetUp]
     public async Task BuildDebuggeeAsync()
     {
-        if (!IntegrationDebugAdapter.IsInstalled)
-        {
-            Assert.Ignore("netcoredbg was not found. Set TOREN_NETCOREDBG_PATH or add netcoredbg to PATH.");
-        }
+        IntegrationDebugAdapter.RequireInstalled();
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         _debuggeeAssembly = await DebuggeeBuild.EnsureBuiltAsync(timeout.Token);
