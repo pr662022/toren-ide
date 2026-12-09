@@ -24,6 +24,7 @@ public sealed class NetCoreDbgAttachFlowTests
     private string _sourcePath = string.Empty;
     private int _loopLine;
     private int _workerLine;
+    private int _sharedLine;
 
     [OneTimeSetUp]
     public async Task BuildDebuggeeAsync()
@@ -38,6 +39,7 @@ public sealed class NetCoreDbgAttachFlowTests
         _sourcePath = RepositoryPaths.DebuggeeProgram;
         _loopLine = SourceMarkers.FindLine(_sourcePath, "loop");
         _workerLine = SourceMarkers.FindLine(_sourcePath, "worker");
+        _sharedLine = SourceMarkers.FindLine(_sourcePath, "shared");
     }
 
     [Test]
@@ -424,6 +426,69 @@ public sealed class NetCoreDbgAttachFlowTests
         var children = await session.GetVariablesAsync(variable.VariablesReference, cancellationToken);
         Assert.That(children.IsSuccess, Is.True, () => children.Error.Message);
         return children.Value!;
+    }
+
+    [Test]
+    public async Task HitCountIsSharedByThreadsHittingTheSameLine()
+    {
+        // Two real threads run the "shared" line. With "== 5" exactly one stop may be shown:
+        // the 5th hit overall, whichever thread makes it. Every other hit is counted and resumed.
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_sharedLine, HitCondition: "== 5")],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+
+        var shown = await WaitForBreakpointStopAsync(session, timeout.Token);
+        Assert.That((await session.ContinueAsync(shown.ThreadId, timeout.Token)).IsSuccess, Is.True);
+
+        // For a while, both threads keep hitting the line; none of those hits may be shown.
+        using (var quietPeriod = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
+        {
+            quietPeriod.CancelAfter(TimeSpan.FromSeconds(1.5));
+            try
+            {
+                var unexpected = await session.WaitForStopAsync(quietPeriod.Token);
+                Assert.Fail($"Only the 5th hit should stop, but another stop was shown: {unexpected.Value}");
+            }
+            catch (OperationCanceledException) when (!timeout.IsCancellationRequested)
+            {
+                // Expected: no further stop within the quiet period.
+            }
+        }
+
+        await session.SetBreakpointsAsync(_sourcePath, [], timeout.Token);
+        await session.DisconnectAsync(timeout.Token);
+
+        var hits = log.Snapshot()
+            .Where(static entry => entry.Direction == DapWireDirection.FromAdapter && entry.Name == "stopped")
+            .Select(static entry => ReadStoppedThreadId(entry.Body))
+            .ToList();
+        TestContext.Out.WriteLine(
+            $"Breakpoint hits reported by netcoredbg: {hits.Count}, threads: {string.Join(", ", hits.Distinct())}");
+        TestContext.Out.WriteLine($"Shown stop: thread {shown.ThreadId} (hit #5 was thread {(hits.Count >= 5 ? hits[4] : 0)})");
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(hits, Has.Count.GreaterThan(5), "Both threads kept hitting the line after the 5th hit.");
+            Assert.That(hits[4], Is.EqualTo(shown.ThreadId), "The shown stop must be the 5th hit overall.");
+            Assert.That(hits.Distinct().Count(), Is.GreaterThanOrEqualTo(2), "Both threads must have hit the line.");
+        });
+    }
+
+    private static int ReadStoppedThreadId(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.GetProperty("body").GetProperty("threadId").GetInt32();
     }
 
     private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(

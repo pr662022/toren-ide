@@ -17,6 +17,22 @@ var worker = new Thread(static () =>
 };
 worker.Start();
 
+// Two threads running the very same line, for hit counts shared across threads.
+for (var index = 1; index <= 2; index++)
+{
+    new Thread(static () =>
+    {
+        while (true)
+        {
+            SharedWork.Run();
+        }
+    })
+    {
+        IsBackground = true,
+        Name = $"Toren shared {index}",
+    }.Start();
+}
+
 Console.WriteLine($"READY {Environment.ProcessId}");
 Console.Out.Flush();
 
@@ -34,6 +50,19 @@ while (lifetime.Elapsed < TimeSpan.FromMinutes(5))
     Thread.Sleep(50);
     GC.KeepAlive(label);
     GC.KeepAlive(order);
+}
+
+internal static class SharedWork
+{
+    private static int s_calls;
+
+    public static int Calls => Volatile.Read(ref s_calls);
+
+    public static void Run()
+    {
+        Interlocked.Increment(ref s_calls); // BREAKPOINT:shared
+        Thread.Sleep(10);
+    }
 }
 
 internal sealed record Address(string City);

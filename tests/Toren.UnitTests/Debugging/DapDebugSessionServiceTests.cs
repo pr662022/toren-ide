@@ -320,6 +320,218 @@ public sealed class DapDebugSessionServiceTests
     }
 
     [Test]
+    public async Task StopsAtOtherBreakpointsOrForOtherReasonsDoNotCount()
+    {
+        await using var harness = await HitCountHarness.StartAsync();
+        await harness.SetAsync(new DebugSourceBreakpoint(16, HitCondition: "% 2"), new DebugSourceBreakpoint(20));
+
+        bool[] shown =
+        [
+            await harness.HitAsync(threadId: 11, line: 20),                  // another breakpoint
+            await harness.HitAsync(threadId: 11, line: 16, reason: "step"),  // stepping onto the line
+            await harness.HitAsync(threadId: 11, line: 16),                  // hit 1 of "% 2"
+            await harness.HitAsync(threadId: 11, line: 16),                  // hit 2 of "% 2"
+        ];
+
+        bool[] expected = [true, true, false, true];
+        Assert.That(shown, Is.EqualTo(expected));
+    }
+
+    [Test]
+    public async Task ThreadsHittingTheSameLineShareOneCountAndTheStoppedThreadIsResumed()
+    {
+        await using var harness = await HitCountHarness.StartAsync();
+        await harness.SetAsync(new DebugSourceBreakpoint(16, HitCondition: "% 3"));
+
+        bool[] shown =
+        [
+            await harness.HitAsync(threadId: 11, line: 16),  // hit 1
+            await harness.HitAsync(threadId: 12, line: 16),  // hit 2, other thread
+            await harness.HitAsync(threadId: 11, line: 16),  // hit 3 -> shown
+            await harness.HitAsync(threadId: 12, line: 16),  // hit 4
+        ];
+
+        bool[] expectedShown = [false, false, true, false];
+        int[] expectedResumed = [11, 12, 12];
+        Assert.Multiple(() =>
+        {
+            Assert.That(shown, Is.EqualTo(expectedShown));
+            Assert.That(harness.ResumedThreadIds, Is.EqualTo(expectedResumed), "Each counted hit resumes the thread that stopped.");
+        });
+    }
+
+    [Test]
+    public async Task RemovingABreakpointForgetsItsCount()
+    {
+        await using var harness = await HitCountHarness.StartAsync();
+        var breakpoint = new DebugSourceBreakpoint(16, HitCondition: "% 3");
+        await harness.SetAsync(breakpoint);
+        bool[] beforeRemoval = [await harness.HitAsync(11, 16), await harness.HitAsync(11, 16)];
+
+        await harness.SetAsync();
+        var afterRemoval = await harness.HitAsync(11, 16);   // a stop already in flight is not counted
+
+        await harness.SetAsync(breakpoint);
+        bool[] afterReAdding = [await harness.HitAsync(11, 16), await harness.HitAsync(11, 16), await harness.HitAsync(11, 16)];
+
+        bool[] twoCountedHits = [false, false];
+        bool[] countedTwiceThenShown = [false, false, true];
+        Assert.Multiple(() =>
+        {
+            Assert.That(beforeRemoval, Is.EqualTo(twoCountedHits));
+            Assert.That(afterRemoval, Is.True);
+            Assert.That(afterReAdding, Is.EqualTo(countedTwiceThenShown), "Re-added breakpoint counts from zero.");
+        });
+    }
+
+    [Test]
+    public async Task ResendingAnUnchangedBreakpointKeepsItsCountButANewConditionStartsOver()
+    {
+        await using var harness = await HitCountHarness.StartAsync();
+        await harness.SetAsync(new DebugSourceBreakpoint(16, HitCondition: "% 3"));
+        bool[] first = [await harness.HitAsync(11, 16), await harness.HitAsync(11, 16)];
+
+        // Adding a breakpoint elsewhere in the file re-sends line 16 unchanged.
+        await harness.SetAsync(new DebugSourceBreakpoint(16, HitCondition: "% 3"), new DebugSourceBreakpoint(20));
+        var third = await harness.HitAsync(11, 16);
+
+        await harness.SetAsync(new DebugSourceBreakpoint(16, HitCondition: "% 2"), new DebugSourceBreakpoint(20));
+        bool[] afterChange = [await harness.HitAsync(11, 16), await harness.HitAsync(11, 16)];
+
+        bool[] twoCountedHits = [false, false];
+        bool[] countedThenShown = [false, true];
+        Assert.Multiple(() =>
+        {
+            Assert.That(first, Is.EqualTo(twoCountedHits));
+            Assert.That(third, Is.True, "The count survived the re-send, so this is hit 3.");
+            Assert.That(afterChange, Is.EqualTo(countedThenShown), "A changed condition counts from zero.");
+        });
+    }
+
+    /// <summary>
+    /// Drives one session through an exact sequence of stops and reports, for each stop,
+    /// whether it was shown to listeners or counted and resumed by Toren.
+    /// </summary>
+    private sealed class HitCountHarness : IAsyncDisposable
+    {
+        private readonly RecordingDebugAdapterClient _client;
+        private readonly IDebugSession _session;
+        private readonly Channel<DapProtocolMessage> _live;
+        private readonly CancellationTokenSource _listening = new();
+        private readonly List<DebugStoppedEvent> _shown = [];
+        private readonly Task _listener;
+        private readonly string _sourcePath = Path.GetFullPath("Program.cs");
+        private int _sequence;
+
+        private HitCountHarness(RecordingDebugAdapterClient client, IDebugSession session, Channel<DapProtocolMessage> live)
+        {
+            _client = client;
+            _session = session;
+            _live = live;
+            var events = session.ReadEventsAsync(_listening.Token);
+            _listener = Task.Run(async () =>
+            {
+                try
+                {
+                    await foreach (var sessionEvent in events)
+                    {
+                        if (sessionEvent is DebugStoppedEvent stopped)
+                        {
+                            lock (_shown)
+                            {
+                                _shown.Add(stopped);
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Disposed.
+                }
+            });
+        }
+
+        public List<int> ResumedThreadIds
+        {
+            get
+            {
+                lock (_client.Commands)
+                {
+                    var threadIds = new List<int>();
+                    for (var index = 0; index < _client.Commands.Count; index++)
+                    {
+                        if (_client.Commands[index] == "continue")
+                        {
+                            using var arguments = JsonDocument.Parse(_client.Arguments[index]);
+                            threadIds.Add(arguments.RootElement.GetProperty("threadId").GetInt32());
+                        }
+                    }
+
+                    return threadIds;
+                }
+            }
+        }
+
+        public static async Task<HitCountHarness> StartAsync()
+        {
+            var live = Channel.CreateUnbounded<DapProtocolMessage>();
+            var client = new RecordingDebugAdapterClient { LiveNotifications = live, EchoBreakpoints = true };
+            var service = new DapDebugSessionService(
+                new SuccessfulLocator(),
+                new RecordingTransportFactory(),
+                new RecordingClientFactory(client));
+            var attached = await service.AttachAsync(42);
+            Assert.That(attached.IsSuccess, Is.True);
+            return new HitCountHarness(client, attached.Value!, live);
+        }
+
+        public async Task SetAsync(params DebugSourceBreakpoint[] breakpoints)
+        {
+            var result = await _session.SetBreakpointsAsync(_sourcePath, breakpoints);
+            Assert.That(result.IsSuccess, Is.True, () => result.Error.Message);
+        }
+
+        /// <summary>Reports one stop and waits until Toren either showed it or resumed the thread.</summary>
+        /// <returns>True when the stop was shown.</returns>
+        public async Task<bool> HitAsync(int threadId, int line, string reason = "breakpoint")
+        {
+            var shownBefore = ShownCount();
+            var resumedBefore = ResumedThreadIds.Count;
+            _client.StackTracePath = _sourcePath;
+            _client.StackTraceLine = line;
+            _live.Writer.TryWrite(AdapterEvent(
+                Interlocked.Increment(ref _sequence),
+                "stopped",
+                $$"""{"reason":"{{reason}}","threadId":{{threadId}}}"""));
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (ShownCount() == shownBefore && ResumedThreadIds.Count == resumedBefore)
+            {
+                await Task.Delay(5, timeout.Token);
+            }
+
+            return ShownCount() > shownBefore;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _live.Writer.TryComplete();
+            await _listening.CancelAsync();
+            await _session.DisposeAsync();
+            await _listener;
+            _listening.Dispose();
+        }
+
+        private int ShownCount()
+        {
+            lock (_shown)
+            {
+                return _shown.Count;
+            }
+        }
+    }
+
+    [Test]
     public async Task HitConditionIsLeftToAnAdapterThatSupportsIt()
     {
         var client = new RecordingDebugAdapterClient
@@ -438,6 +650,14 @@ public sealed class DapDebugSessionServiceTests
         /// <summary>When set, notifications come from this channel instead of the constructor list.</summary>
         public Channel<DapProtocolMessage>? LiveNotifications { get; init; }
 
+        /// <summary>Answer setBreakpoints with one verified breakpoint per requested line.</summary>
+        public bool EchoBreakpoints { get; init; }
+
+        /// <summary>When set, stackTrace answers with one frame at this file and line.</summary>
+        public string? StackTracePath { get; set; }
+
+        public int StackTraceLine { get; set; }
+
         public Task<Result<DapProtocolMessage>> SendRequestAsync(
             string command,
             object? arguments = null,
@@ -451,6 +671,26 @@ public sealed class DapDebugSessionServiceTests
             }
 
             var responseBody = command == "initialize" ? InitializeBody : null;
+            if (command == "setBreakpoints" && EchoBreakpoints && arguments is not null)
+            {
+                using var request = JsonDocument.Parse(JsonSerializer.Serialize(arguments));
+                var lines = request.RootElement.GetProperty("breakpoints").EnumerateArray()
+                    .Select(static breakpoint => breakpoint.GetProperty("line").GetInt32())
+                    .ToArray();
+                responseBody = JsonSerializer.Serialize(new
+                {
+                    breakpoints = lines.Select(static (line, index) => new { id = index + 1, verified = true, line }),
+                });
+            }
+
+            if (command == "stackTrace" && StackTracePath is { } framePath)
+            {
+                responseBody = JsonSerializer.Serialize(new
+                {
+                    stackFrames = new[] { new { id = 0, name = "Main", line = StackTraceLine, column = 1, source = new { path = framePath } } },
+                });
+            }
+
             if (responseBody is null && ResponseBodies.TryGetValue(command, out var configuredBody))
             {
                 responseBody = configuredBody;
