@@ -111,6 +111,12 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
             cancellationToken);
     }
 
+    public Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(
+        CancellationToken cancellationToken = default) =>
+        WithSessionAsync(
+            session => session.GetThreadsAsync(cancellationToken),
+            cancellationToken);
+
     public Task<Result<IReadOnlyList<DebugStackFrame>>> GetStackTraceAsync(
         int threadId,
         CancellationToken cancellationToken = default) =>

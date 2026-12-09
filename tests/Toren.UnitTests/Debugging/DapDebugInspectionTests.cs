@@ -87,6 +87,31 @@ public sealed class DapDebugInspectionTests
     }
 
     [Test]
+    public async Task ThreadsAreListedWithFallbackNamesAndMalformedEntriesSkipped()
+    {
+        var client = new InspectionClient();
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new TransportFactory(),
+            new ClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        var threads = await session.GetThreadsAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(threads.IsSuccess, Is.True);
+            Assert.That(threads.Value, Is.EqualTo(new[]
+            {
+                new DebugThread(7, "Main Thread"),
+                new DebugThread(9, "Thread 9"),
+            }));
+        });
+    }
+
+    [Test]
     public async Task InvalidInspectionPayloadReturnsRecoverableFailure()
     {
         var client = new InspectionClient(invalidVariables: true);
@@ -154,6 +179,15 @@ public sealed class DapDebugInspectionTests
                             line = 12,
                             column = 9,
                         },
+                    },
+                },
+                "threads" => new
+                {
+                    threads = new object[]
+                    {
+                        new { id = 7, name = "Main Thread" },
+                        new { id = 9, name = "" },
+                        new { name = "entry without id is skipped" },
                     },
                 },
                 "scopes" => new

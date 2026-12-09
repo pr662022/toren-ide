@@ -140,6 +140,43 @@ public sealed class DebugSessionViewModelTests
         });
     }
 
+    [Test]
+    public async Task StopListsAllThreadsAndSelectingAnotherThreadShowsItsStack()
+    {
+        var session = new StubSession();
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.WaitForStopAndRefreshAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.Threads, Has.Count.EqualTo(2));
+            Assert.That(viewModel.Threads[0].Name, Is.EqualTo("Main Thread"));
+            Assert.That(viewModel.Threads[1].Name, Is.EqualTo("Toren worker"));
+            Assert.That(viewModel.Threads[0].IsStoppedThread, Is.True);
+            Assert.That(viewModel.Threads[0].IsCurrent, Is.True);
+            Assert.That(viewModel.Threads[1].IsCurrent, Is.False);
+            Assert.That(viewModel.StackFrames[0].Name, Is.EqualTo("Program.Main()"));
+        });
+
+        await viewModel.SelectThreadAsync(viewModel.Threads[1]);
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.StackFrames.Single().Name, Is.EqualTo("Worker.Run()"));
+            Assert.That(viewModel.SelectedFrame?.Id, Is.EqualTo(201));
+            Assert.That(viewModel.Threads[0].IsCurrent, Is.False);
+            Assert.That(viewModel.Threads[1].IsCurrent, Is.True);
+        });
+
+        await viewModel.ContinueAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(session.LastContinueThreadId, Is.EqualTo(9), "Continue acts on the selected thread.");
+            Assert.That(viewModel.Threads, Is.Empty, "Threads are only listed while paused.");
+        });
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(
@@ -163,6 +200,15 @@ public sealed class DebugSessionViewModelTests
         public DebugEvaluationContext LastEvaluationContext { get; private set; }
 
         public List<DebugSourceBreakpoint> RequestedBreakpoints { get; } = [];
+
+        public int? LastContinueThreadId { get; private set; }
+
+        public Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(Result.Success<IReadOnlyList<DebugThread>>(
+                [new DebugThread(7, "Main Thread"), new DebugThread(9, "Toren worker")]));
+        }
 
         public Task<Result<DebugStopInfo>> WaitForStopAsync(CancellationToken cancellationToken = default)
         {
@@ -193,7 +239,9 @@ public sealed class DebugSessionViewModelTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(Result.Success<IReadOnlyList<DebugStackFrame>>(
-                [new DebugStackFrame(101, "Program.Main()", "/workspace/Program.cs", 12, 5)]));
+                threadId == 9
+                    ? [new DebugStackFrame(201, "Worker.Run()", "/workspace/Worker.cs", 30, 9)]
+                    : [new DebugStackFrame(101, "Program.Main()", "/workspace/Program.cs", 12, 5)]));
         }
 
         public Task<Result<IReadOnlyList<DebugScope>>> GetScopesAsync(
@@ -230,6 +278,7 @@ public sealed class DebugSessionViewModelTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             ContinueCount++;
+            LastContinueThreadId = threadId;
             return Task.FromResult(Result.Success(true));
         }
 

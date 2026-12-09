@@ -3,6 +3,20 @@
 // without updating hard-coded line numbers in the tests.
 using System.Diagnostics;
 
+// A second, named thread so tests can check that every thread is listed and inspectable.
+var worker = new Thread(static () =>
+{
+    while (true)
+    {
+        Thread.Sleep(20); // BREAKPOINT:worker
+    }
+})
+{
+    IsBackground = true,
+    Name = "Toren worker",
+};
+worker.Start();
+
 Console.WriteLine($"READY {Environment.ProcessId}");
 Console.Out.Flush();
 

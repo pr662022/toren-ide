@@ -40,6 +40,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     [ObservableProperty]
     private string _breakpointHitCondition = string.Empty;
 
+    public ObservableCollection<DebugThreadItemViewModel> Threads { get; } = new();
+
     public ObservableCollection<DebugStackFrame> StackFrames { get; } = new();
 
     public ObservableCollection<DebugLocalItemViewModel> Locals { get; } = new();
@@ -67,6 +69,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     public bool CanRunToCursor => CanContinue;
 
     public bool CanEvaluate => IsStopped && SelectedFrame is not null;
+
+    public bool HasThreads => Threads.Count > 0;
 
     public bool HasStackFrames => StackFrames.Count > 0;
 
@@ -114,15 +118,85 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threadId);
         _lastThreadId = threadId;
+        Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
         var generation = ++_refreshGeneration;
 
-        var stack = await _coordinator.GetStackTraceAsync(threadId, cancellationToken).ConfigureAwait(true);
+        // All threads are paused together (netcoredbg reports allThreadsStopped), so list them all.
+        var threads = await _coordinator.GetThreadsAsync(cancellationToken).ConfigureAwait(true);
         if (generation != _refreshGeneration)
         {
             return;
+        }
+
+        if (threads.IsSuccess)
+        {
+            foreach (var thread in threads.Value!)
+            {
+                Threads.Add(new DebugThreadItemViewModel(thread, thread.Id == threadId)
+                {
+                    IsCurrent = thread.Id == threadId,
+                });
+            }
+        }
+
+        if (!await LoadStackAsync(threadId, generation, cancellationToken).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        StatusText = StackFrames.Count > 0
+            ? $"Paused: {StackFrames[0].Name}"
+            : $"Paused on thread {threadId}.";
+        NotifyCollectionProperties();
+        NotifyStateProperties();
+    }
+
+    /// <summary>
+    /// Shows another paused thread: its call stack, locals and watches. Step and Continue then act on it.
+    /// </summary>
+    public async Task SelectThreadAsync(
+        DebugThreadItemViewModel thread,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(thread);
+        if (!IsStopped || thread.Id == _lastThreadId)
+        {
+            return;
+        }
+
+        _lastThreadId = thread.Id;
+        foreach (var item in Threads)
+        {
+            item.IsCurrent = item.Id == thread.Id;
+        }
+
+        StackFrames.Clear();
+        Locals.Clear();
+        SelectedFrame = null;
+        var generation = ++_refreshGeneration;
+        if (!await LoadStackAsync(thread.Id, generation, cancellationToken).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        StatusText = StackFrames.Count > 0
+            ? $"Thread {thread.Name}: {StackFrames[0].Name}"
+            : $"Thread {thread.Name} has no stack frames to show.";
+        NotifyCollectionProperties();
+        NotifyStateProperties();
+    }
+
+    /// <summary>Loads the call stack of a thread, selects its top frame and refreshes watches.</summary>
+    /// <returns>False when a newer refresh took over or the stack could not be read.</returns>
+    private async Task<bool> LoadStackAsync(int threadId, int generation, CancellationToken cancellationToken)
+    {
+        var stack = await _coordinator.GetStackTraceAsync(threadId, cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return false;
         }
 
         if (stack.IsFailure)
@@ -130,7 +204,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             StatusText = stack.Error.Message;
             NotifyCollectionProperties();
             NotifyStateProperties();
-            return;
+            return false;
         }
 
         foreach (var frame in stack.Value!)
@@ -144,16 +218,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         await RefreshWatchesAsync(cancellationToken).ConfigureAwait(true);
-        if (generation != _refreshGeneration)
-        {
-            return;
-        }
-
-        StatusText = StackFrames.Count > 0
-            ? $"Paused: {StackFrames[0].Name}"
-            : $"Paused on thread {threadId}.";
-        NotifyCollectionProperties();
-        NotifyStateProperties();
+        return generation == _refreshGeneration;
     }
 
     public async Task SelectFrameAsync(
@@ -603,6 +668,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     private void ClearPausedState()
     {
         _refreshGeneration++;
+        Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
@@ -623,6 +689,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private void NotifyCollectionProperties()
     {
+        OnPropertyChanged(nameof(HasThreads));
         OnPropertyChanged(nameof(HasStackFrames));
         OnPropertyChanged(nameof(HasLocals));
         OnPropertyChanged(nameof(HasWatches));

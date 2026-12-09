@@ -23,6 +23,7 @@ public sealed class NetCoreDbgAttachFlowTests
     private string _debuggeeAssembly = string.Empty;
     private string _sourcePath = string.Empty;
     private int _loopLine;
+    private int _workerLine;
 
     [OneTimeSetUp]
     public async Task BuildDebuggeeAsync()
@@ -36,6 +37,7 @@ public sealed class NetCoreDbgAttachFlowTests
         _debuggeeAssembly = await DebuggeeBuild.EnsureBuiltAsync(timeout.Token);
         _sourcePath = RepositoryPaths.DebuggeeProgram;
         _loopLine = SourceMarkers.FindLine(_sourcePath, "loop");
+        _workerLine = SourceMarkers.FindLine(_sourcePath, "worker");
     }
 
     [Test]
@@ -275,6 +277,56 @@ public sealed class NetCoreDbgAttachFlowTests
             "Each loop iteration is one hit, so two shown stops must be exactly 4 iterations apart.");
 
         await ReleaseAsync(session, second.ThreadId, timeout.Token);
+    }
+
+    [Test]
+    public async Task EveryThreadIsListedAndItsStackCanBeRead()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(new DapWireLog())
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine)],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+        var stop = await WaitForBreakpointStopAsync(session, timeout.Token);
+
+        var threads = await session.GetThreadsAsync(timeout.Token);
+        Assert.That(threads.IsSuccess, Is.True, () => threads.Error.Message);
+        TestContext.Out.WriteLine("Threads reported by netcoredbg:");
+        foreach (var thread in threads.Value!)
+        {
+            TestContext.Out.WriteLine($"  {thread.Id}: {thread.Name}");
+        }
+
+        var worker = threads.Value.FirstOrDefault(static thread => thread.Name == "Toren worker");
+        Assert.That(worker, Is.Not.Null, "The named worker thread should be listed.");
+        var workerStack = await session.GetStackTraceAsync(worker!.Id, timeout.Token);
+        Assert.That(workerStack.IsSuccess, Is.True, () => workerStack.Error.Message);
+        TestContext.Out.WriteLine("Worker thread stack:");
+        foreach (var frame in workerStack.Value!)
+        {
+            TestContext.Out.WriteLine($"  {frame.Name}  {frame.SourcePath}:{frame.Line}");
+        }
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(threads.Value.Select(static thread => thread.Id), Does.Contain(stop.ThreadId));
+            Assert.That(worker.Id, Is.Not.EqualTo(stop.ThreadId));
+            Assert.That(
+                workerStack.Value.Any(frame =>
+                    Path.GetFileName(frame.SourcePath) == "Program.cs" && frame.Line == _workerLine),
+                Is.True,
+                "The paused worker thread should be inside its loop in Program.cs.");
+        });
+
+        await ReleaseAsync(session, stop.ThreadId, timeout.Token);
     }
 
     private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(

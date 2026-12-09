@@ -11,6 +11,37 @@ internal static class DapDebugInspectionParser
     private const string InvalidVariablesErrorCode = "debug.session.invalid-variables";
     private const string InvalidEvaluationErrorCode = "debug.session.invalid-evaluation";
     private const string InvalidGotoTargetsErrorCode = "debug.session.invalid-goto-targets";
+    private const string InvalidThreadsErrorCode = "debug.session.invalid-threads";
+
+    public static Result<IReadOnlyList<DebugThread>> ParseThreads(string payload)
+    {
+        using var document = JsonDocument.Parse(payload);
+        if (!TryGetBodyArray(document.RootElement, "threads", out var threadsElement))
+        {
+            return Failure<IReadOnlyList<DebugThread>>(
+                InvalidThreadsErrorCode,
+                "The debug adapter returned an invalid threads response.");
+        }
+
+        var threads = new List<DebugThread>();
+        foreach (var element in threadsElement.EnumerateArray())
+        {
+            // Skip malformed entries instead of failing the whole list: one odd thread
+            // should not hide all the others.
+            if (element.ValueKind == JsonValueKind.Object
+                && element.TryGetProperty("id", out var idProperty)
+                && idProperty.TryGetInt32(out var id)
+                && id > 0)
+            {
+                var name = TryGetRequiredString(element, "name", out var reported) && reported!.Length > 0
+                    ? reported!
+                    : $"Thread {id}";
+                threads.Add(new DebugThread(id, name));
+            }
+        }
+
+        return Result.Success<IReadOnlyList<DebugThread>>(threads);
+    }
 
     public static Result<IReadOnlyList<DebugStackFrame>> ParseStackTrace(string payload)
     {

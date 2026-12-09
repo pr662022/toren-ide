@@ -30,6 +30,10 @@ public interface IDebugSession : IAsyncDisposable
         IReadOnlyList<DebugSourceBreakpoint> breakpoints,
         CancellationToken cancellationToken = default);
 
+    /// <summary>All threads of the debuggee. Implementations without thread support return none.</summary>
+    Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Success<IReadOnlyList<DebugThread>>([]));
+
     Task<Result<IReadOnlyList<DebugStackFrame>>> GetStackTraceAsync(
         int threadId,
         CancellationToken cancellationToken = default);

@@ -247,6 +247,17 @@ public sealed class DapDebugSessionService(
             return parsed;
         }
 
+        public async Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(
+            CancellationToken cancellationToken = default)
+        {
+            var response = await _client.SendRequestAsync(
+                "threads",
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return response.IsFailure
+                ? Result.Failure<IReadOnlyList<DebugThread>>(response.Error)
+                : DapDebugInspectionParser.ParseThreads(response.Value!.Payload);
+        }
+
         public async Task<Result<IReadOnlyList<DebugStackFrame>>> GetStackTraceAsync(
             int threadId,
             CancellationToken cancellationToken = default)
