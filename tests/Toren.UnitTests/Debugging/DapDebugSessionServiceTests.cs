@@ -15,6 +15,12 @@ public sealed class DapDebugSessionServiceTests
 {
     private static readonly string[] ExpectedAttachCommands =
         ["initialize", "attach", "configurationDone"];
+    private static readonly string[] ExpectedLaunchCommands =
+        ["initialize", "launch", "setBreakpoints", "setExceptionBreakpoints", "configurationDone"];
+    private static readonly string[] ExpectedConfiguredAttachCommands =
+        ["initialize", "attach", "setBreakpoints", "configurationDone"];
+    private static readonly string[] LaunchArguments = ["app.dll", "--fast"];
+    private static readonly string[] AllExceptions = ["all"];
     private static readonly string[] ExpectedAdapterArguments =
         ["--interpreter=vscode"];
 
@@ -532,6 +538,101 @@ public sealed class DapDebugSessionServiceTests
     }
 
     [Test]
+    public async Task LaunchSendsTheConfigurationAfterInitializedAndBeforeConfigurationDone()
+    {
+        var live = Channel.CreateUnbounded<DapProtocolMessage>();
+        var client = new RecordingDebugAdapterClient { LiveNotifications = live, EchoBreakpoints = true, EmitInitialized = true };
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var request = new DebugLaunchRequest(
+            "dotnet",
+            LaunchArguments,
+            "/work",
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["TOREN_MODE"] = "test" },
+            StopAtEntry: true);
+        var configuration = new DebugSessionConfiguration(
+            [new DebugSourceBreakpoints("/work/Program.cs", [new DebugSourceBreakpoint(16)])],
+            AllExceptions);
+
+        var launched = await service.LaunchAsync(request, configuration);
+
+        Assert.That(launched.IsSuccess, Is.True, () => launched.Error.Message);
+        await using var session = launched.Value!;
+        using var sent = JsonDocument.Parse(client.Arguments[client.Commands.IndexOf("launch")]);
+        var launch = sent.RootElement;
+        Assert.Multiple(() =>
+        {
+            Assert.That(client.Commands, Is.EqualTo(ExpectedLaunchCommands));
+            Assert.That(launch.GetProperty("program").GetString(), Is.EqualTo("dotnet"));
+            Assert.That(
+                launch.GetProperty("args").EnumerateArray().Select(static argument => argument.GetString()),
+                Is.EqualTo(LaunchArguments));
+            Assert.That(launch.GetProperty("cwd").GetString(), Is.EqualTo("/work"));
+            Assert.That(launch.GetProperty("env").GetProperty("TOREN_MODE").GetString(), Is.EqualTo("test"));
+            Assert.That(launch.GetProperty("stopAtEntry").GetBoolean(), Is.True);
+        });
+    }
+
+    [Test]
+    public async Task AttachWithAConfigurationUsesTheSameStartUpOrder()
+    {
+        var live = Channel.CreateUnbounded<DapProtocolMessage>();
+        var client = new RecordingDebugAdapterClient { LiveNotifications = live, EchoBreakpoints = true, EmitInitialized = true };
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+
+        var attached = await service.AttachAsync(
+            42,
+            new DebugSessionConfiguration([new DebugSourceBreakpoints("/work/Program.cs", [new DebugSourceBreakpoint(16)])], []));
+
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+        Assert.That(client.Commands, Is.EqualTo(ExpectedConfiguredAttachCommands));
+    }
+
+    [Test]
+    public async Task ALaunchedProgramReportsItsProcessIdAndEarlyOutputIsKeptForTheFirstListener()
+    {
+        var live = Channel.CreateUnbounded<DapProtocolMessage>();
+        var client = new RecordingDebugAdapterClient { LiveNotifications = live, EmitInitialized = true };
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new RecordingTransportFactory(),
+            new RecordingClientFactory(client));
+        var launched = await service.LaunchAsync(
+            new DebugLaunchRequest("dotnet", LaunchArguments, null, new Dictionary<string, string>()),
+            DebugSessionConfiguration.Empty);
+        Assert.That(launched.IsSuccess, Is.True, () => launched.Error.Message);
+        await using var session = launched.Value!;
+
+        // The program prints before anyone listens; the process event comes after it.
+        live.Writer.TryWrite(AdapterEvent(1, "output", """{"category":"stdout","output":"READY 4321\n"}"""));
+        live.Writer.TryWrite(AdapterEvent(2, "process", """{"name":"app","systemProcessId":4321}"""));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (session.ProcessId != 4321)
+        {
+            await Task.Delay(5, timeout.Token);
+        }
+
+        var events = session.ReadEventsAsync(timeout.Token);
+        live.Writer.TryComplete();
+        var outputs = new List<string>();
+        await foreach (var sessionEvent in events)
+        {
+            if (sessionEvent is DebugOutputEvent output)
+            {
+                outputs.Add(output.Output);
+            }
+        }
+
+        Assert.That(outputs, Does.Contain("READY 4321\n"), "Output printed before the first listener must not be lost.");
+    }
+
+    [Test]
     public async Task HitConditionIsLeftToAnAdapterThatSupportsIt()
     {
         var client = new RecordingDebugAdapterClient
@@ -653,6 +754,9 @@ public sealed class DapDebugSessionServiceTests
         /// <summary>Answer setBreakpoints with one verified breakpoint per requested line.</summary>
         public bool EchoBreakpoints { get; init; }
 
+        /// <summary>Like a real adapter, report "initialized" once launch/attach has been requested.</summary>
+        public bool EmitInitialized { get; init; }
+
         /// <summary>When set, stackTrace answers with one frame at this file and line.</summary>
         public string? StackTracePath { get; set; }
 
@@ -668,6 +772,11 @@ public sealed class DapDebugSessionServiceTests
             {
                 Commands.Add(command);
                 Arguments.Add(arguments is null ? string.Empty : JsonSerializer.Serialize(arguments));
+            }
+
+            if (EmitInitialized && command is "launch" or "attach")
+            {
+                LiveNotifications?.Writer.TryWrite(AdapterEvent(900, "initialized", "{}"));
             }
 
             var responseBody = command == "initialize" ? InitializeBody : null;

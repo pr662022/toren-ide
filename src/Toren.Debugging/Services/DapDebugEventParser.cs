@@ -37,6 +37,9 @@ internal static class DapDebugEventParser
                 GetString(body, "reason") ?? string.Empty,
                 breakpoint),
             "exited" => new DebugExitedEvent(GetInt32(body, "exitCode")),
+            "process" => new DebugProcessEvent(
+                GetPositiveInt32(body, "systemProcessId"),
+                GetString(body, "name") ?? string.Empty),
             "terminated" => new DebugTerminatedEvent(),
             _ => new DebugOtherEvent(eventName),
         };

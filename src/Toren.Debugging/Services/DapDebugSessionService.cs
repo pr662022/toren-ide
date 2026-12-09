@@ -21,13 +21,81 @@ public sealed class DapDebugSessionService(
     private readonly IDebugAdapterClientFactory _clientFactory = clientFactory
         ?? throw new ArgumentNullException(nameof(clientFactory));
 
-    public async Task<Result<IDebugSession>> AttachAsync(
+    private static readonly TimeSpan InitializedTimeout = TimeSpan.FromSeconds(10);
+
+    public Task<Result<IDebugSession>> AttachAsync(
         int processId,
+        string? workingDirectory = null,
+        CancellationToken cancellationToken = default) =>
+        AttachAsync(processId, DebugSessionConfiguration.Empty, workingDirectory, cancellationToken);
+
+    public Task<Result<IDebugSession>> AttachAsync(
+        int processId,
+        DebugSessionConfiguration configuration,
         string? workingDirectory = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
+        ArgumentNullException.ThrowIfNull(configuration);
+        return StartSessionAsync(
+            "attach",
+            new
+            {
+                name = "Attach .NET process",
+                type = "coreclr",
+                request = "attach",
+                processId,
+            },
+            processId,
+            configuration,
+            // Without an initial configuration, keep the original sequence: the app sends
+            // breakpoints right after attaching.
+            waitForInitialized: !configuration.IsEmpty,
+            workingDirectory,
+            cancellationToken);
+    }
 
+    public Task<Result<IDebugSession>> LaunchAsync(
+        DebugLaunchRequest request,
+        DebugSessionConfiguration configuration,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Program);
+        ArgumentNullException.ThrowIfNull(configuration);
+        return StartSessionAsync(
+            "launch",
+            new
+            {
+                name = "Launch .NET program",
+                type = "coreclr",
+                request = "launch",
+                program = request.Program,
+                args = request.Arguments.ToArray(),
+                cwd = request.WorkingDirectory,
+                env = request.EnvironmentVariables,
+                stopAtEntry = request.StopAtEntry,
+            },
+            processId: 0,
+            configuration,
+            waitForInitialized: true,
+            request.WorkingDirectory,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// The DAP start-up sequence: initialize, then launch/attach, then — after the adapter's
+    /// "initialized" event — breakpoints and exception filters, and finally configurationDone.
+    /// </summary>
+    private async Task<Result<IDebugSession>> StartSessionAsync(
+        string startCommand,
+        object startArguments,
+        int processId,
+        DebugSessionConfiguration configuration,
+        bool waitForInitialized,
+        string? workingDirectory,
+        CancellationToken cancellationToken)
+    {
         var adapterResult = _adapterLocator.Locate();
         if (adapterResult.IsFailure)
         {
@@ -41,6 +109,7 @@ public sealed class DapDebugSessionService(
         }
 
         var client = _clientFactory.Create(transportResult.Value!);
+        DapDebugSession? session = null;
         try
         {
             var initialize = await client.SendRequestAsync(
@@ -59,22 +128,40 @@ public sealed class DapDebugSessionService(
                 cancellationToken).ConfigureAwait(false);
             if (initialize.IsFailure)
             {
-                return await DisposeWithFailureAsync(client, initialize.Error).ConfigureAwait(false);
+                return await FailAsync(client, initialize.Error).ConfigureAwait(false);
             }
 
-            var attach = await client.SendRequestAsync(
-                "attach",
-                new
-                {
-                    name = "Attach .NET process",
-                    type = "coreclr",
-                    request = "attach",
-                    processId,
-                },
-                cancellationToken).ConfigureAwait(false);
-            if (attach.IsFailure)
+            var capabilities = DapDebugCapabilitiesParser.ParseInitializeResponse(initialize.Value!.Payload);
+            session = new DapDebugSession(processId, client, capabilities);
+            var initialized = waitForInitialized ? session.WaitForInitializedAsync() : Task.CompletedTask;
+
+            // Do not wait for the launch/attach response yet: an adapter may answer it only
+            // after configurationDone, which comes later.
+            var start = client.SendRequestAsync(startCommand, startArguments, cancellationToken);
+            if (waitForInitialized)
             {
-                return await DisposeWithFailureAsync(client, attach.Error).ConfigureAwait(false);
+                var first = await Task.WhenAny(initialized, start).ConfigureAwait(false);
+                if (first == start)
+                {
+                    var early = await start.ConfigureAwait(false);
+                    if (early.IsFailure)
+                    {
+                        return await FailAsync(session, early.Error).ConfigureAwait(false);
+                    }
+                }
+
+                // An adapter that never sends "initialized" must not block forever.
+                await Task.WhenAny(initialized, Task.Delay(InitializedTimeout, cancellationToken)).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await ApplyConfigurationAsync(session, configuration, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var started = await start.ConfigureAwait(false);
+                if (started.IsFailure)
+                {
+                    return await FailAsync(session, started.Error).ConfigureAwait(false);
+                }
             }
 
             var configurationDone = await client.SendRequestAsync(
@@ -82,24 +169,55 @@ public sealed class DapDebugSessionService(
                 cancellationToken: cancellationToken).ConfigureAwait(false);
             if (configurationDone.IsFailure)
             {
-                return await DisposeWithFailureAsync(client, configurationDone.Error).ConfigureAwait(false);
+                return await FailAsync(session, configurationDone.Error).ConfigureAwait(false);
             }
 
-            var capabilities = DapDebugCapabilitiesParser.ParseInitializeResponse(initialize.Value!.Payload);
-            return Result.Success<IDebugSession>(new DapDebugSession(processId, client, capabilities));
+            var startResult = await start.ConfigureAwait(false);
+            if (startResult.IsFailure)
+            {
+                return await FailAsync(session, startResult.Error).ConfigureAwait(false);
+            }
+
+            return Result.Success<IDebugSession>(session);
         }
         catch (OperationCanceledException)
         {
-            await client.DisposeAsync().ConfigureAwait(false);
+            if (session is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+
             throw;
         }
     }
 
-    private static async Task<Result<IDebugSession>> DisposeWithFailureAsync(
-        IDebugAdapterClient client,
-        OperationError error)
+    private static async Task ApplyConfigurationAsync(
+        DapDebugSession session,
+        DebugSessionConfiguration configuration,
+        CancellationToken cancellationToken)
     {
-        await client.DisposeAsync().ConfigureAwait(false);
+        // Failures here are not fatal: the debug session still works, and the app re-applies
+        // breakpoints afterwards and shows their state (for example "not verified").
+        foreach (var source in configuration.Breakpoints)
+        {
+            await session.SetBreakpointsAsync(source.SourcePath, source.Breakpoints, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (configuration.ExceptionFilters.Count > 0)
+        {
+            await session.SetExceptionBreakpointsAsync(configuration.ExceptionFilters, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<Result<IDebugSession>> FailAsync(IAsyncDisposable owner, OperationError error)
+    {
+        await owner.DisposeAsync().ConfigureAwait(false);
         return Result.Failure<IDebugSession>(error);
     }
 
@@ -131,10 +249,20 @@ public sealed class DapDebugSessionService(
         private readonly object _hitGate = new();
         private readonly Dictionary<string, List<HitCounter>> _hitCountersBySource = new(FileSystemPath.Comparer);
 
+        // Events that arrive before anyone subscribes are kept (up to a limit) for the first
+        // subscriber, so e.g. the first output lines of a launched program are not lost.
+        private const int BacklogLimit = 1000;
+        private readonly Queue<DebugSessionEvent> _backlog = new();
+        private bool _backlogDelivered;
+
+        private readonly TaskCompletionSource _initialized = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private int _processId = processId;
         private int _disconnected;
         private int _disposeState;
 
-        public int ProcessId { get; } = processId;
+        /// <summary>The debuggee's process id; for a launched program it is set once the adapter reports it.</summary>
+        public int ProcessId => Volatile.Read(ref _processId);
 
         public DebugCapabilities Capabilities { get; } = capabilities;
 
@@ -146,6 +274,17 @@ public sealed class DapDebugSessionService(
                 new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
             lock (_eventGate)
             {
+                if (!_backlogDelivered)
+                {
+                    _backlogDelivered = true;
+                    foreach (var earlier in _backlog)
+                    {
+                        subscriber.Writer.TryWrite(earlier);
+                    }
+
+                    _backlog.Clear();
+                }
+
                 if (_pumpCompleted)
                 {
                     subscriber.Writer.TryComplete();
@@ -514,6 +653,13 @@ public sealed class DapDebugSessionService(
             _pumpCancellation.Dispose();
         }
 
+        /// <summary>Completes when the adapter reports "initialized" (or its event stream ends).</summary>
+        public Task WaitForInitializedAsync()
+        {
+            EnsurePumpStarted();
+            return _initialized.Task;
+        }
+
         private void EnsurePumpStarted()
         {
             var completeNow = false;
@@ -555,6 +701,15 @@ public sealed class DapDebugSessionService(
                     }
 
                     var sessionEvent = DapDebugEventParser.Parse(message);
+                    if (sessionEvent is DebugOtherEvent { EventName: "initialized" })
+                    {
+                        _initialized.TrySetResult();
+                    }
+                    else if (sessionEvent is DebugProcessEvent { ProcessId: { } reportedProcessId })
+                    {
+                        Volatile.Write(ref _processId, reportedProcessId);
+                    }
+
                     if (sessionEvent is DebugStoppedEvent { ThreadId: { } threadId, Reason: "breakpoint" } stopped
                         && HasHitCounters()
                         && await ResumeIfHitConditionNotMetAsync(stopped, threadId, cancellationToken)
@@ -717,6 +872,17 @@ public sealed class DapDebugSessionService(
         {
             lock (_eventGate)
             {
+                if (!_backlogDelivered)
+                {
+                    _backlog.Enqueue(sessionEvent);
+                    if (_backlog.Count > BacklogLimit)
+                    {
+                        _backlog.Dequeue();
+                    }
+
+                    return;
+                }
+
                 foreach (var subscriber in _subscribers)
                 {
                     subscriber.Writer.TryWrite(sessionEvent);
@@ -726,6 +892,7 @@ public sealed class DapDebugSessionService(
 
         private void CompleteEventStreams()
         {
+            _initialized.TrySetResult();
             lock (_eventGate)
             {
                 _pumpCompleted = true;

@@ -3,6 +3,9 @@
 // without updating hard-coded line numbers in the tests.
 using System.Diagnostics;
 
+// Runs exactly once, immediately at start-up: only a breakpoint set before the program runs can hit it.
+Console.WriteLine("STARTING"); // BREAKPOINT:startup
+
 // A second, named thread so tests can check that every thread is listed and inspectable.
 var worker = new Thread(static () =>
 {
