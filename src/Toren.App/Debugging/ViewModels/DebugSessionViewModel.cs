@@ -226,6 +226,29 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
     }
 
+    /// <summary>
+    /// Breakpoints and the user's exception filter choices, to apply before a launched program runs.
+    /// </summary>
+    public DebugSessionConfiguration CreateInitialConfiguration()
+    {
+        var breakpoints = _breakpointsBySource
+            .Select(static entry => new DebugSourceBreakpoints(
+                entry.Key,
+                entry.Value
+                    .Select(static definition => new DebugSourceBreakpoint(
+                        definition.Line,
+                        definition.Condition,
+                        definition.HitCondition))
+                    .ToArray()))
+            .ToArray();
+        var exceptionFilters = _exceptionFilterChoices
+            .Where(static choice => choice.Value)
+            .Select(static choice => choice.Key)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        return new DebugSessionConfiguration(breakpoints, exceptionFilters);
+    }
+
     private async Task SendExceptionFiltersAsync(CancellationToken cancellationToken)
     {
         if (!IsAttached)

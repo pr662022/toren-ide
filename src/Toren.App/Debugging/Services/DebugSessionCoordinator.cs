@@ -40,28 +40,48 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
         }
     }
 
-    public async Task<Result<bool>> AttachAsync(
+    public Task<Result<bool>> AttachAsync(
         int processId,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
+        return StartSessionAsync(
+            token => _sessionService.AttachAsync(processId, cancellationToken: token),
+            cancellationToken);
+    }
+
+    /// <summary>Starts a program under the debugger, replacing any current session.</summary>
+    public Task<Result<bool>> LaunchAsync(
+        DebugLaunchRequest request,
+        DebugSessionConfiguration configuration,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(configuration);
+        return StartSessionAsync(
+            token => _sessionService.LaunchAsync(request, configuration, token),
+            cancellationToken);
+    }
+
+    private async Task<Result<bool>> StartSessionAsync(
+        Func<CancellationToken, Task<Result<IDebugSession>>> start,
+        CancellationToken cancellationToken)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await DisposeSessionAsync().ConfigureAwait(false);
-            var attached = await _sessionService
-                .AttachAsync(processId, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-            if (attached.IsFailure)
+            var started = await start(cancellationToken).ConfigureAwait(false);
+            if (started.IsFailure)
             {
-                return Result.Failure<bool>(attached.Error);
+                return Result.Failure<bool>(started.Error);
             }
 
-            _session = attached.Value;
+            _session = started.Value;
             Interlocked.Exchange(ref _stoppedThreadId, 0);
-            StartListening(attached.Value!);
+            StartListening(started.Value!);
             NotifyStateChanged();
             return Result.Success(true);
         }

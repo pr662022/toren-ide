@@ -157,14 +157,30 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
         StatusText = $"Launch profiles unavailable: {message}";
     }
 
-    public async Task ExecuteAsync(
+    public Task ExecuteAsync(
         DotNetCommandKind kind,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExecuteCoreAsync(kind, startupProjectOnly: false, cancellationToken);
+
+    /// <summary>
+    /// Builds only the selected startup project with the selected configuration and target framework,
+    /// showing the output like any other command. Used before starting a debug session.
+    /// </summary>
+    /// <returns>True when the build ran and succeeded.</returns>
+    public Task<bool> BuildStartupProjectAsync(CancellationToken cancellationToken = default) =>
+        CanRun
+            ? ExecuteCoreAsync(DotNetCommandKind.Build, startupProjectOnly: true, cancellationToken)
+            : Task.FromResult(false);
+
+    private async Task<bool> ExecuteCoreAsync(
+        DotNetCommandKind kind,
+        bool startupProjectOnly,
+        CancellationToken cancellationToken)
     {
-        var canStart = kind == DotNetCommandKind.Run ? CanRun : CanExecute;
+        var canStart = kind == DotNetCommandKind.Run || startupProjectOnly ? CanRun : CanExecute;
         if (_disposed || _workspace is null || !canStart)
         {
-            return;
+            return false;
         }
 
         using var executionCancellation =
@@ -180,7 +196,7 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
 
         try
         {
-            var request = CreateRequest(kind, workspace);
+            var request = CreateRequest(kind, workspace, startupProjectOnly);
             var isStreaming = _commandService is IStreamingDotNetCommandService;
             var result = isStreaming
                 ? await ((IStreamingDotNetCommandService)_commandService)
@@ -198,7 +214,7 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
                 AddOutput(result.Error.Message, ExecutionOutputLineKind.StandardError);
                 StatusText = $"{displayName} could not start.";
                 AddOutput(StatusText, ExecutionOutputLineKind.Status);
-                return;
+                return false;
             }
 
             if (!isStreaming)
@@ -214,11 +230,13 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
             CommandCompleted?.Invoke(
                 this,
                 new WorkspaceCommandCompletedEventArgs(workspace, result.Value));
+            return result.Value.Succeeded;
         }
         catch (OperationCanceledException) when (executionCancellation.IsCancellationRequested)
         {
             StatusText = $"{displayName} canceled.";
             AddOutput(StatusText, ExecutionOutputLineKind.Status);
+            return false;
         }
         finally
         {
@@ -267,9 +285,12 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
         OnPropertyChanged(nameof(CanRun));
     }
 
-    private DotNetCommandRequest CreateRequest(DotNetCommandKind kind, WorkspaceDescriptor workspace)
+    private DotNetCommandRequest CreateRequest(
+        DotNetCommandKind kind,
+        WorkspaceDescriptor workspace,
+        bool startupProjectOnly)
     {
-        if (kind == DotNetCommandKind.Run && SelectedRunTarget is { } runTarget)
+        if ((kind == DotNetCommandKind.Run || startupProjectOnly) && SelectedRunTarget is { } runTarget)
         {
             var projectPath = Path.GetFullPath(runTarget.ProjectPath);
             return new DotNetCommandRequest(
@@ -278,7 +299,7 @@ public sealed partial class WorkspaceExecutionViewModel(IDotNetCommandService co
                 projectPath,
                 Configuration,
                 TargetFramework,
-                LaunchProfile: LaunchProfile);
+                LaunchProfile: kind == DotNetCommandKind.Run ? LaunchProfile : null);
         }
 
         var fullPath = Path.GetFullPath(workspace.Path);

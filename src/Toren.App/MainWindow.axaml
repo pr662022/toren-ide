@@ -133,8 +133,15 @@
                     SelectedIndex="-1" IsEnabled="False"
                     ToolTip.Tip="Startup project" ToolTip.ShowOnDisabled="True"
                     AutomationProperties.Name="Startup project" />
+          <Button x:Name="DebugStartupProjectButton" Classes="command-button" IsEnabled="False"
+                  ToolTip.Tip="Start debugging selected startup project (F5)" ToolTip.ShowOnDisabled="True"
+                  AutomationProperties.Name="Start debugging selected startup project">
+            <Path Width="16" Height="16" Stretch="Uniform"
+                  Fill="{DynamicResource TorenSuccessBrush}"
+                  Data="{StaticResource TorenIconDebug}" />
+          </Button>
           <Button x:Name="RunStartupProjectButton" Classes="command-button run" IsEnabled="False"
-                  ToolTip.Tip="Run selected startup project (F5)" ToolTip.ShowOnDisabled="True"
+                  ToolTip.Tip="Run selected startup project without debugging (Ctrl+F5)" ToolTip.ShowOnDisabled="True"
                   AutomationProperties.Name="Run selected startup project">
             <Path Width="16" Height="16" Stretch="Uniform"
                   Fill="{DynamicResource TorenSuccessBrush}"

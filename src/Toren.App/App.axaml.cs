@@ -340,12 +340,19 @@ public sealed partial class App : Application
             workspaceTestDiscoveryService,
             new TestExplorerViewModel(dotNetTestRunService, dotNetTestDebugService),
             viewModel.SetStatus);
+        var debugSessionViewModel = new DebugSessionViewModel(debugSessionCoordinator);
         DebugSessionController.Attach(
             mainWindow,
             viewModel,
             debugSessionCoordinator,
-            new DebugSessionViewModel(debugSessionCoordinator),
-            viewModel.SetStatus);
+            debugSessionViewModel,
+            viewModel.SetStatus,
+            new StartDebuggingService(
+                workspaceExecution,
+                new MsBuildDotNetLaunchTargetResolver(processRunner),
+                debugSessionCoordinator,
+                debugSessionViewModel),
+            workspaceExecution);
         TerminalController.Attach(
             mainWindow,
             viewModel,

@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AvaloniaEdit;
 using Toren.App.Debugging.ViewModels;
+using Toren.App.Execution.ViewModels;
 using Toren.App.Shell;
 using Toren.App.ViewModels;
 using Toren.App.Views.Debugging;
@@ -22,6 +24,10 @@ internal sealed class DebugSessionController
     private readonly Button _debugButton;
     private readonly SidebarController _sidebar;
     private readonly DebugPanel _panel;
+    private readonly StartDebuggingService? _startDebugging;
+    private readonly WorkspaceExecutionViewModel? _execution;
+    private readonly Button? _startDebuggingButton;
+    private bool _starting;
     private bool _wasAttached;
     private bool _detached;
 
@@ -31,9 +37,13 @@ internal sealed class DebugSessionController
         DebugSessionCoordinator coordinator,
         DebugSessionViewModel viewModel,
         Action<string> setStatus,
-        Button debugButton)
+        Button debugButton,
+        StartDebuggingService? startDebugging,
+        WorkspaceExecutionViewModel? execution)
     {
         _window = window;
+        _startDebugging = startDebugging;
+        _execution = execution;
         _shell = shell;
         _coordinator = coordinator;
         _viewModel = viewModel;
@@ -59,6 +69,18 @@ internal sealed class DebugSessionController
         _coordinator.OutputReceived += Coordinator_OnOutputReceived;
         _window.KeyDown += Window_OnKeyDown;
         _window.Closed += Window_OnClosed;
+
+        _startDebuggingButton = window.FindControl<Button>("DebugStartupProjectButton");
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.Click += StartDebuggingButton_OnClick;
+        }
+
+        if (_execution is not null)
+        {
+            _execution.PropertyChanged += Execution_OnPropertyChanged;
+        }
+
         SynchronizeSession();
     }
 
@@ -67,7 +89,9 @@ internal sealed class DebugSessionController
         MainWindowViewModel shell,
         DebugSessionCoordinator coordinator,
         DebugSessionViewModel viewModel,
-        Action<string> setStatus)
+        Action<string> setStatus,
+        StartDebuggingService? startDebugging = null,
+        WorkspaceExecutionViewModel? execution = null)
     {
         ArgumentNullException.ThrowIfNull(window);
         ArgumentNullException.ThrowIfNull(shell);
@@ -87,7 +111,9 @@ internal sealed class DebugSessionController
             coordinator,
             viewModel,
             setStatus,
-            debugButton);
+            debugButton,
+            startDebugging,
+            execution);
     }
 
     private void DebugButton_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -96,8 +122,93 @@ internal sealed class DebugSessionController
         _setStatus(_viewModel.StatusText);
     }
 
+    private async void StartDebuggingButton_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        await StartDebuggingAsync().ConfigureAwait(true);
+    }
+
+    private void Execution_OnPropertyChanged(object? sender, PropertyChangedEventArgs eventArgs)
+    {
+        if (eventArgs.PropertyName is nameof(WorkspaceExecutionViewModel.CanRun)
+            or nameof(WorkspaceExecutionViewModel.IsRunning))
+        {
+            UpdateStartDebuggingButton();
+        }
+    }
+
+    private void UpdateStartDebuggingButton()
+    {
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.IsEnabled = !_starting && _startDebugging?.CanStart == true;
+        }
+    }
+
+    private async Task StartDebuggingAsync()
+    {
+        if (_startDebugging is null || _starting)
+        {
+            return;
+        }
+
+        if (!_startDebugging.CanStart)
+        {
+            _setStatus(_coordinator.IsAttached
+                ? "A debug session is already running. Stop it first (Shift+F5)."
+                : "Choose a startup project to debug.");
+            return;
+        }
+
+        _starting = true;
+        UpdateStartDebuggingButton();
+        var project = _execution?.SelectedRunTarget?.DisplayName ?? "the startup project";
+        _setStatus($"Building {project} for debugging\u2026");
+        try
+        {
+            var started = await _startDebugging.StartAsync().ConfigureAwait(true);
+            if (started.IsFailure)
+            {
+                _setStatus(started.Error.Message);
+                return;
+            }
+
+            _sidebar.Show("DebugActivityButton");
+            _setStatus($"Debugging {project}. Program output appears in the Debug Console.");
+        }
+        finally
+        {
+            _starting = false;
+            UpdateStartDebuggingButton();
+        }
+    }
+
     private async void Window_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
+        // Visual Studio keys: F5 starts debugging (or continues when paused), Shift+F5 stops it.
+        if (eventArgs.Key == Key.F5 && eventArgs.KeyModifiers == KeyModifiers.None && _startDebugging is not null)
+        {
+            eventArgs.Handled = true;
+            if (_viewModel.CanContinue)
+            {
+                await _viewModel.ContinueAsync().ConfigureAwait(true);
+                _setStatus(_viewModel.StatusText);
+            }
+            else if (!_coordinator.IsAttached)
+            {
+                await StartDebuggingAsync().ConfigureAwait(true);
+            }
+
+            return;
+        }
+
+        if (eventArgs.Key == Key.F5 && eventArgs.KeyModifiers == KeyModifiers.Shift && _coordinator.IsAttached)
+        {
+            eventArgs.Handled = true;
+            await _viewModel.StopAsync().ConfigureAwait(true);
+            _setStatus(_viewModel.StatusText);
+            return;
+        }
+
         if (eventArgs.Key != Key.F9 || eventArgs.KeyModifiers != KeyModifiers.None)
         {
             return;
@@ -150,6 +261,7 @@ internal sealed class DebugSessionController
         }
 
         _viewModel.RefreshSessionState();
+        UpdateStartDebuggingButton();
         if (!_coordinator.IsAttached)
         {
             _wasAttached = false;
@@ -284,6 +396,15 @@ internal sealed class DebugSessionController
         _coordinator.StateChanged -= Coordinator_OnStateChanged;
         _coordinator.Stopped -= Coordinator_OnStopped;
         _coordinator.OutputReceived -= Coordinator_OnOutputReceived;
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.Click -= StartDebuggingButton_OnClick;
+        }
+
+        if (_execution is not null)
+        {
+            _execution.PropertyChanged -= Execution_OnPropertyChanged;
+        }
         _window.KeyDown -= Window_OnKeyDown;
         _window.Closed -= Window_OnClosed;
         _panel.NavigateFrameAsync = null;
