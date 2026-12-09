@@ -23,6 +23,9 @@ Console.Out.Flush();
 var counter = 0;
 var lifetime = Stopwatch.StartNew();
 
+// Nested objects and a large collection, for testing the expandable Locals/Watch tree.
+var order = new Order("A-17", new Customer("Ana", new Address("Sarajevo")), Enumerable.Range(1, 250).ToList());
+
 // Safety net: the process ends by itself if a test run forgets to stop it.
 while (lifetime.Elapsed < TimeSpan.FromMinutes(5))
 {
@@ -30,4 +33,11 @@ while (lifetime.Elapsed < TimeSpan.FromMinutes(5))
     var label = $"tick {counter}"; // BREAKPOINT:loop
     Thread.Sleep(50);
     GC.KeepAlive(label);
+    GC.KeepAlive(order);
 }
+
+internal sealed record Address(string City);
+
+internal sealed record Customer(string Name, Address Address);
+
+internal sealed record Order(string Id, Customer Customer, List<int> Items);

@@ -271,7 +271,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     variable.Name,
                     variable.Value,
                     variable.Type,
-                    variable.VariablesReference));
+                    variable.VariablesReference,
+                    LoadVariablesAsync,
+                    variable.IndexedVariables,
+                    variable.NamedVariables));
             }
         }
 
@@ -502,6 +505,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(0, null, null);
         }
 
         NotifyStateProperties();
@@ -564,6 +568,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(0, null, null);
             return;
         }
 
@@ -577,12 +582,18 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = result.Value!.Value;
             watch.Type = result.Value.Type;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(
+                result.Value.VariablesReference,
+                result.Value.IndexedVariables,
+                LoadVariablesAsync,
+                namedVariables: result.Value.NamedVariables);
         }
         else
         {
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = result.Error.Message;
+            watch.SetChildrenSource(0, null, null);
         }
     }
 
@@ -672,7 +683,19 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
+
+        // Expanded watch children belong to the stop that just ended; their values are stale now.
+        foreach (var watch in Watches)
+        {
+            watch.SetChildrenSource(0, null, null);
+        }
     }
+
+    private Task<Result<IReadOnlyList<DebugVariable>>> LoadVariablesAsync(
+        int variablesReference,
+        DebugVariablePage? page,
+        CancellationToken cancellationToken) =>
+        _coordinator.GetVariablesAsync(variablesReference, page, cancellationToken);
 
     private void NotifyStateProperties()
     {

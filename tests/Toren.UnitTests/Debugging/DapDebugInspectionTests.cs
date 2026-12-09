@@ -112,6 +112,34 @@ public sealed class DapDebugInspectionTests
     }
 
     [Test]
+    public async Task PagedVariablesRequestOnlyTheRequestedElements()
+    {
+        var client = new InspectionClient();
+        var service = new DapDebugSessionService(
+            new SuccessfulLocator(),
+            new TransportFactory(),
+            new ClientFactory(client));
+        var attached = await service.AttachAsync(42);
+        Assert.That(attached.IsSuccess, Is.True);
+        await using var session = attached.Value!;
+
+        var page = await session.GetVariablesAsync(200, new DebugVariablePage(1, 1));
+
+        using var sent = JsonDocument.Parse(client.Arguments["variables"]);
+        Assert.Multiple(() =>
+        {
+            Assert.That(sent.RootElement.GetProperty("filter").GetString(), Is.EqualTo("indexed"));
+            Assert.That(sent.RootElement.GetProperty("start").GetInt32(), Is.EqualTo(1));
+            Assert.That(sent.RootElement.GetProperty("count").GetInt32(), Is.EqualTo(1));
+            Assert.That(page.IsSuccess, Is.True);
+            Assert.That(page.Value, Has.Count.EqualTo(1), "Never more than one page, even if the adapter sends more.");
+            Assert.That(page.Value![0].Name, Is.EqualTo("[1]"), "The slice starts at the requested index.");
+            Assert.That(page.Value[0].IndexedVariables, Is.EqualTo(5));
+            Assert.That(page.Value[0].NamedVariables, Is.EqualTo(2));
+        });
+    }
+
+    [Test]
     public async Task InvalidInspectionPayloadReturnsRecoverableFailure()
     {
         var client = new InspectionClient(invalidVariables: true);
@@ -200,6 +228,16 @@ public sealed class DapDebugInspectionTests
                             variablesReference = 200,
                             expensive = false,
                         },
+                    },
+                },
+                "variables" when Arguments[command].Contains("\"filter\":\"indexed\"", StringComparison.Ordinal) => new
+                {
+                    // Everything from the first element, like an adapter that ignores start/count.
+                    variables = new object[]
+                    {
+                        new { name = "[0]", value = "{Item}", type = "Item", variablesReference = 7 },
+                        new { name = "[1]", value = "{Item}", type = "Item", variablesReference = 8, indexedVariables = 5, namedVariables = 2 },
+                        new { name = "[2]", value = "{Item}", type = "Item", variablesReference = 9 },
                     },
                 },
                 "variables" when invalidVariables => new

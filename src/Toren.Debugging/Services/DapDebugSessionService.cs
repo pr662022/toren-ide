@@ -291,18 +291,54 @@ public sealed class DapDebugSessionService(
                 : DapDebugInspectionParser.ParseScopes(response.Value!.Payload);
         }
 
+        public Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
+            int variablesReference,
+            CancellationToken cancellationToken = default) =>
+            GetVariablesAsync(variablesReference, page: null, cancellationToken);
+
         public async Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
             int variablesReference,
+            DebugVariablePage? page,
             CancellationToken cancellationToken = default)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(variablesReference);
+            if (page is not null)
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(page.Start);
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(page.Count);
+            }
+
+            // DAP paging: only the indexed (or named) children in [start, start + count).
             var response = await _client.SendRequestAsync(
                 "variables",
-                new { variablesReference },
+                new
+                {
+                    variablesReference,
+                    filter = page?.Filter switch
+                    {
+                        DebugVariableFilter.Named => "named",
+                        DebugVariableFilter.Indexed => "indexed",
+                        _ => null,
+                    },
+                    start = page?.Start,
+                    count = page?.Count,
+                },
                 cancellationToken).ConfigureAwait(false);
-            return response.IsFailure
-                ? Result.Failure<IReadOnlyList<DebugVariable>>(response.Error)
-                : DapDebugInspectionParser.ParseVariables(response.Value!.Payload);
+            if (response.IsFailure)
+            {
+                return Result.Failure<IReadOnlyList<DebugVariable>>(response.Error);
+            }
+
+            var variables = DapDebugInspectionParser.ParseVariables(response.Value!.Payload);
+            if (page is null || variables.IsFailure || variables.Value!.Count <= page.Count)
+            {
+                return variables;
+            }
+
+            // An adapter that ignores paging returns all children from the first one;
+            // cut out the requested slice so the UI never shows more than one page.
+            return Result.Success<IReadOnlyList<DebugVariable>>(
+                variables.Value.Skip(page.Start).Take(page.Count).ToArray());
         }
 
         public async Task<Result<DebugEvaluationResult>> EvaluateAsync(

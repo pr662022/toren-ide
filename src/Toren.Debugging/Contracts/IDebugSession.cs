@@ -46,6 +46,16 @@ public interface IDebugSession : IAsyncDisposable
         int variablesReference,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Children of a variable, optionally only one page of a large collection's elements.
+    /// Implementations without paging return all children.
+    /// </summary>
+    Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
+        int variablesReference,
+        DebugVariablePage? page,
+        CancellationToken cancellationToken = default) =>
+        GetVariablesAsync(variablesReference, cancellationToken);
+
     Task<Result<DebugEvaluationResult>> EvaluateAsync(
         string expression,
         int? frameId = null,

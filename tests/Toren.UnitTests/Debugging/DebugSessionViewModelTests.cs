@@ -10,6 +10,8 @@ namespace Toren.UnitTests.Debugging;
 [TestFixture]
 public sealed class DebugSessionViewModelTests
 {
+    private static readonly string[] PersonMembers = ["Name", "Address"];
+
     [Test]
     public async Task StopRefreshPopulatesStackLocalsAndWatches()
     {
@@ -177,6 +179,116 @@ public sealed class DebugSessionViewModelTests
         });
     }
 
+    [Test]
+    public async Task ObjectLocalsExpandIntoNestedMembersOnlyWhenOpened()
+    {
+        var session = new StubSession();
+        session.ExtraLocals.Add(new DebugVariable("person", "{Person}", "Person", 300));
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.WaitForStopAndRefreshAsync();
+
+        var count = viewModel.Locals[0];
+        var person = viewModel.Locals[1];
+        Assert.Multiple(() =>
+        {
+            Assert.That(count.HasChildren, Is.False);
+            Assert.That(person.HasChildren, Is.True);
+            Assert.That(person.Children.Single().IsMessage, Is.True, "Only a Loading placeholder before expanding.");
+        });
+
+        await person.LoadChildrenAsync();
+        var address = person.Children[1];
+        await address.LoadChildrenAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(person.Children.Select(static child => child.Name), Is.EqualTo(PersonMembers));
+            Assert.That(person.Children[0].Value, Is.EqualTo("\"Ana\""));
+            Assert.That(address.Children.Single().Name, Is.EqualTo("City"));
+            Assert.That(address.Children.Single().Value, Is.EqualTo("\"Sarajevo\""));
+        });
+    }
+
+    [Test]
+    public async Task LargeCollectionsAreSplitIntoPagesThatLoadOnDemand()
+    {
+        var session = new StubSession();
+        session.ExtraLocals.Add(new DebugVariable("items", "Count = 250", "List<int>", 500, IndexedVariables: 250));
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.WaitForStopAndRefreshAsync();
+        var items = viewModel.Locals[1];
+
+        await items.LoadChildrenAsync();
+        var lastRange = items.Children[2];
+        await lastRange.LoadChildrenAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(items.Children, Has.Count.EqualTo(3));
+            Assert.That(items.Children[0].Name, Is.EqualTo("[0..99]"));
+            Assert.That(items.Children[1].Name, Is.EqualTo("[100..199]"));
+            Assert.That(lastRange.Name, Is.EqualTo("[200..249]"));
+            Assert.That(session.LastPage, Is.EqualTo(new DebugVariablePage(200, 50)));
+            Assert.That(lastRange.Children, Has.Count.EqualTo(50));
+            Assert.That(lastRange.Children[0].Name, Is.EqualTo("[200]"));
+        });
+    }
+
+    [Test]
+    public async Task ArraysReportedAsNamedChildrenArePagedByName()
+    {
+        // netcoredbg reports array elements as named children, e.g. int[150] -> namedVariables = 150.
+        var session = new StubSession();
+        session.ExtraLocals.Add(new DebugVariable("_items", "{int[150]}", "int[]", 600, NamedVariables: 150));
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator);
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.WaitForStopAndRefreshAsync();
+        var array = viewModel.Locals[1];
+
+        await array.LoadChildrenAsync();
+        await array.Children[1].LoadChildrenAsync();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(array.Children, Has.Count.EqualTo(2));
+            Assert.That(array.Children[1].Name, Is.EqualTo("[100..149]"));
+            Assert.That(session.LastPage, Is.EqualTo(new DebugVariablePage(100, 50, DebugVariableFilter.Named)));
+            Assert.That(array.Children[1].Children[0].Name, Is.EqualTo("[100]"));
+        });
+    }
+
+    [Test]
+    public async Task ObjectWatchCanBeExpandedAndForgetsChildrenWhenExecutionResumes()
+    {
+        var session = new StubSession();
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var viewModel = new DebugSessionViewModel(coordinator) { WatchExpression = "person" };
+        await coordinator.AttachAsync(session.ProcessId);
+        await viewModel.AddWatchAsync();
+        await viewModel.WaitForStopAndRefreshAsync();
+        var watch = viewModel.Watches.Single();
+
+        await watch.LoadChildrenAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(watch.Value, Is.EqualTo("{Person}"));
+            Assert.That(watch.HasChildren, Is.True);
+            Assert.That(watch.Children.Select(static child => child.Name), Is.EqualTo(PersonMembers));
+        });
+
+        await viewModel.ContinueAsync();
+        Assert.Multiple(() =>
+        {
+            Assert.That(watch.HasChildren, Is.False);
+            Assert.That(watch.Children, Is.Empty);
+        });
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(
@@ -253,13 +365,41 @@ public sealed class DebugSessionViewModelTests
                 [new DebugScope("Locals", 200, false)]));
         }
 
+        /// <summary>Extra locals returned for the "Locals" scope, after "count".</summary>
+        public List<DebugVariable> ExtraLocals { get; } = [];
+
+        public DebugVariablePage? LastPage { get; private set; }
+
         public Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
             int variablesReference,
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            IReadOnlyList<DebugVariable> variables = variablesReference switch
+            {
+                // person -> { Name, Address -> { City } }
+                300 => [new DebugVariable("Name", "\"Ana\"", "string", 0), new DebugVariable("Address", "{Address}", "Address", 400)],
+                400 => [new DebugVariable("City", "\"Sarajevo\"", "string", 0)],
+                _ => [new DebugVariable("count", "5", "int", 0), .. ExtraLocals],
+            };
+            return Task.FromResult(Result.Success(variables));
+        }
+
+        public Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
+            int variablesReference,
+            DebugVariablePage? page,
+            CancellationToken cancellationToken = default)
+        {
+            if (page is null)
+            {
+                return GetVariablesAsync(variablesReference, cancellationToken);
+            }
+
+            LastPage = page;
             return Task.FromResult(Result.Success<IReadOnlyList<DebugVariable>>(
-                [new DebugVariable("count", "5", "int", 0)]));
+                Enumerable.Range(page.Start, page.Count)
+                    .Select(static index => new DebugVariable($"[{index}]", $"{index}", "int", 0))
+                    .ToArray()));
         }
 
         public Task<Result<DebugEvaluationResult>> EvaluateAsync(
@@ -271,7 +411,9 @@ public sealed class DebugSessionViewModelTests
             cancellationToken.ThrowIfCancellationRequested();
             LastEvaluationFrameId = frameId;
             LastEvaluationContext = context;
-            return Task.FromResult(Result.Success(new DebugEvaluationResult("6", "int", 0)));
+            return Task.FromResult(Result.Success(expression == "person"
+                ? new DebugEvaluationResult("{Person}", "Person", 300)
+                : new DebugEvaluationResult("6", "int", 0)));
         }
 
         public Task<Result<bool>> ContinueAsync(int threadId, CancellationToken cancellationToken = default)

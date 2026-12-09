@@ -138,6 +138,14 @@ public sealed class DebugSessionCoordinator(IDebugSessionService sessionService)
             session => session.GetVariablesAsync(variablesReference, cancellationToken),
             cancellationToken);
 
+    public Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
+        int variablesReference,
+        DebugVariablePage? page,
+        CancellationToken cancellationToken = default) =>
+        WithSessionAsync(
+            session => session.GetVariablesAsync(variablesReference, page, cancellationToken),
+            cancellationToken);
+
     public Task<Result<DebugEvaluationResult>> EvaluateAsync(
         string expression,
         int? frameId = null,

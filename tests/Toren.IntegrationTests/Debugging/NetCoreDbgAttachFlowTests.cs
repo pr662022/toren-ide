@@ -329,6 +329,103 @@ public sealed class NetCoreDbgAttachFlowTests
         await ReleaseAsync(session, stop.ThreadId, timeout.Token);
     }
 
+    [Test]
+    public async Task NestedObjectsAndLargeCollectionsCanBeExpanded()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var log = new DapWireLog();
+        await using var debuggee = await DebuggeeProcess.StartAsync(_debuggeeAssembly, timeout.Token);
+        var attached = await IntegrationDebugAdapter
+            .CreateSessionService(log)
+            .AttachAsync(debuggee.ProcessId, cancellationToken: timeout.Token);
+        Assert.That(attached.IsSuccess, Is.True, () => attached.Error.Message);
+        await using var session = attached.Value!;
+
+        var breakpoints = await session.SetBreakpointsAsync(
+            _sourcePath,
+            [new DebugSourceBreakpoint(_loopLine)],
+            timeout.Token);
+        Assert.That(breakpoints.IsSuccess, Is.True, () => breakpoints.Error.Message);
+        var stop = await WaitForBreakpointStopAsync(session, timeout.Token);
+        var stack = await session.GetStackTraceAsync(stop.ThreadId, timeout.Token);
+        Assert.That(stack.IsSuccess, Is.True, () => stack.Error.Message);
+
+        var locals = await GetLocalsAsync(session, stack.Value![0].Id, timeout.Token);
+        var order = locals.Single(static variable => variable.Name == "order");
+        var orderMembers = await ExpandAsync(session, order, timeout.Token);
+        var customer = orderMembers.Single(static variable => variable.Name == "Customer");
+        var customerMembers = await ExpandAsync(session, customer, timeout.Token);
+        var address = customerMembers.Single(static variable => variable.Name == "Address");
+        var addressMembers = await ExpandAsync(session, address, timeout.Token);
+        var items = orderMembers.Single(static variable => variable.Name == "Items");
+        var itemsChildren = await ExpandAsync(session, items, timeout.Token);
+
+        // netcoredbg shows List<T> as a plain object; its elements live in the backing array "_items",
+        // and it reports array elements as NAMED children ([0], [1], ...), so page by name.
+        var backingArray = itemsChildren.Single(static variable => variable.Name == "_items");
+        var page = await session.GetVariablesAsync(
+            backingArray.VariablesReference,
+            new DebugVariablePage(100, 50, DebugVariableFilter.Named),
+            timeout.Token);
+        Assert.That(page.IsSuccess, Is.True, () => page.Error.Message);
+
+        TestContext.Out.WriteLine($"order: {order.Value}  (ref {order.VariablesReference})");
+        TestContext.Out.WriteLine($"order members: {string.Join(", ", orderMembers.Select(static v => v.Name))}");
+        TestContext.Out.WriteLine($"Items: {items.Value}  {DescribeCounts(items)}");
+        TestContext.Out.WriteLine($"Items members: {string.Join(", ", itemsChildren.Select(static v => v.Name))}");
+        TestContext.Out.WriteLine($"_items: {backingArray.Value}  type={backingArray.Type}  {DescribeCounts(backingArray)}");
+        TestContext.Out.WriteLine(
+            $"_items page [100, 150): {page.Value!.Count}, first: {string.Join(", ", page.Value.Take(3).Select(static v => $"{v.Name}={v.Value}"))}");
+        TestContext.Out.WriteLine("Raw 'variables' response for the page:");
+        TestContext.Out.WriteLine(log.LastBody(DapWireDirection.FromAdapter, "variables"));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(order.VariablesReference, Is.GreaterThan(0), "An object must be expandable.");
+            Assert.That(customer.VariablesReference, Is.GreaterThan(0));
+            Assert.That(addressMembers.Single(static v => v.Name == "City").Value, Is.EqualTo("\"Sarajevo\""));
+            Assert.That(page.Value, Has.Count.EqualTo(50), "A page never has more elements than requested.");
+            Assert.That(page.Value[0].Name, Is.EqualTo("[100]"), "The page must start at the requested index.");
+            Assert.That(page.Value[0].Value, Is.EqualTo("101"), "Items are 1..250, so element [100] is 101.");
+        });
+
+        await ReleaseAsync(session, stop.ThreadId, timeout.Token);
+    }
+
+    private static string DescribeCounts(DebugVariable variable) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"indexed={variable.IndexedVariables?.ToString(CultureInfo.InvariantCulture) ?? "-"} named={variable.NamedVariables?.ToString(CultureInfo.InvariantCulture) ?? "-"}");
+
+    private static async Task<IReadOnlyList<DebugVariable>> GetLocalsAsync(
+        IDebugSession session,
+        int frameId,
+        CancellationToken cancellationToken)
+    {
+        var scopes = await session.GetScopesAsync(frameId, cancellationToken);
+        Assert.That(scopes.IsSuccess, Is.True, () => scopes.Error.Message);
+        var locals = new List<DebugVariable>();
+        foreach (var scope in scopes.Value!.Where(static scope => scope.VariablesReference > 0))
+        {
+            var variables = await session.GetVariablesAsync(scope.VariablesReference, cancellationToken);
+            Assert.That(variables.IsSuccess, Is.True, () => variables.Error.Message);
+            locals.AddRange(variables.Value!);
+        }
+
+        return locals;
+    }
+
+    private static async Task<IReadOnlyList<DebugVariable>> ExpandAsync(
+        IDebugSession session,
+        DebugVariable variable,
+        CancellationToken cancellationToken)
+    {
+        Assert.That(variable.VariablesReference, Is.GreaterThan(0), $"'{variable.Name}' has no children.");
+        var children = await session.GetVariablesAsync(variable.VariablesReference, cancellationToken);
+        Assert.That(children.IsSuccess, Is.True, () => children.Error.Message);
+        return children.Value!;
+    }
+
     private static async Task<DebugStopInfo> WaitForBreakpointStopAsync(
         IDebugSession session,
         CancellationToken cancellationToken)

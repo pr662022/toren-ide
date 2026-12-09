@@ -147,7 +147,13 @@ internal static class DapDebugInspectionParser
                 && parsedReference >= 0
                     ? parsedReference
                     : 0;
-            variables.Add(new DebugVariable(name!, value!, type, variablesReference));
+            variables.Add(new DebugVariable(
+                name!,
+                value!,
+                type,
+                variablesReference,
+                GetOptionalNonNegativeInt32(element, "indexedVariables"),
+                GetOptionalNonNegativeInt32(element, "namedVariables")));
         }
 
         return Result.Success<IReadOnlyList<DebugVariable>>(variables);
@@ -175,7 +181,12 @@ internal static class DapDebugInspectionParser
             && parsedReference >= 0
                 ? parsedReference
                 : 0;
-        return Result.Success(new DebugEvaluationResult(value!, type, variablesReference));
+        return Result.Success(new DebugEvaluationResult(
+            value!,
+            type,
+            variablesReference,
+            GetOptionalNonNegativeInt32(body, "indexedVariables"),
+            GetOptionalNonNegativeInt32(body, "namedVariables")));
     }
 
     public static Result<int> ParseGotoTargetId(string payload)
@@ -246,6 +257,13 @@ internal static class DapDebugInspectionParser
             && property.TryGetInt32(out value)
             && value >= 0;
     }
+
+    private static int? GetOptionalNonNegativeInt32(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out var property)
+        && property.TryGetInt32(out var value)
+        && value >= 0
+            ? value
+            : null;
 
     private static int? GetOptionalPositiveInt32(JsonElement element, string propertyName) =>
         element.TryGetProperty(propertyName, out var property)
