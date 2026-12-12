@@ -18,7 +18,7 @@ using Toren.Workspaces.Services;
 
 if (args.Length < 2)
 {
-    Console.Error.WriteLine("Usage: PerformanceProbe <solution> <output.json> [--skip-graph] [--skip-overlap] [--per-project] [--nodes <count>] [--compare-evaluation] [--compare-diagnostics] [--active-document <file name>] [--completion-at <line:column>]");
+    Console.Error.WriteLine("Usage: PerformanceProbe <solution> <output.json> [--skip-graph] [--skip-overlap] [--per-project] [--nodes <count>] [--compare-evaluation] [--compare-diagnostics] [--active-document <file name>] [--completion-at <line:column>] [--open-document-first] [--diagnostics-concurrency <count>]");
     return;
 }
 
@@ -235,6 +235,20 @@ for (var i = 0; i < 2; i++) await Measure("semantic_context_workspace_warm", asy
 // the first sample is the first Roslyn request for the project: the project context for the active
 // document, then Roslyn completion at the caret. The roslyn_only row repeats
 // completion on a ready context to separate Roslyn's share from preparing the context.
+// --open-document-first reproduces what the editor does when the file opens, before the user can
+// type: semantic highlighting of the active document. It fills the same project state completion
+// uses, so the first completion afterwards is what a user actually waits for.
+if (args.Contains("--open-document-first"))
+{
+    var highlighting = new RoslynCSharpSemanticHighlightingService();
+    await Measure("open_document_highlighting", async () =>
+    {
+        var context = await contexts.CreateAsync(solution, activeDocument, [activeDocument], timeout.Token);
+        if (context is null) return (false, 0, "No context");
+        return (true, (await highlighting.GetHighlightsAsync(context, timeout.Token)).Count, (string?)null);
+    });
+}
+
 var completion = new RoslynCSharpCompletionService();
 var (completionLine, completionColumn) = FindCompletionPosition(activeDocument.Text, args);
 Console.WriteLine($"Completion position: {Path.GetFileName(activePath)} {completionLine}:{completionColumn}");

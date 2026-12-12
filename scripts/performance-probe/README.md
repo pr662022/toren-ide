@@ -39,6 +39,7 @@ Options:
 - `--compare-diagnostics` adds a `diagnostics_equivalence` phase that analyzes every document alone and fails if the result differs from whole-project analysis.
 - `--active-document <file name>` selects the document for the editor phases; the default is `ContentItem.cs`.
 - `--diagnostics-concurrency <count>` sets how many projects the coordinator analyzes at a time; the default is the application's, half the processors and at most three.
+- `--open-document-first` runs semantic highlighting of the active document before the completion phases, as the editor does when a file opens (`open_document_highlighting`). The first completion then measures what a user waits for in the application rather than a cold process.
 - `--completion-at <line:column>` sets the completion caret (1-based). By default it is placed right after the first member access (`name.`) in the document body, where typing "." opens completion.
 
 The semantic and diagnostics phases need built project references. On a solution that is restored but not built they report the missing references, as the application does, and measure only the work up to that point.
