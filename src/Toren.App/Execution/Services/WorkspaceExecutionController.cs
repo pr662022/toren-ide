@@ -118,7 +118,7 @@ internal sealed class WorkspaceExecutionController
         if (_runButton is not null)
         {
             _runButton.Click += RunButton_OnClick;
-            ToolTip.SetTip(_runButton, "Run selected startup project (F5)");
+            ToolTip.SetTip(_runButton, "Run selected startup project without debugging (Ctrl+F5)");
             AutomationProperties.SetName(_runButton, "Run selected startup project");
         }
 
@@ -406,7 +406,9 @@ internal sealed class WorkspaceExecutionController
             return;
         }
 
-        if (eventArgs.Key == Key.F5 && eventArgs.KeyModifiers == KeyModifiers.None)
+        // Visual Studio keys: Ctrl+F5 runs without debugging; F5 belongs to the debugger.
+        if (eventArgs.Key == Key.F5
+            && (eventArgs.KeyModifiers == KeyModifiers.Control || eventArgs.KeyModifiers == KeyModifiers.Meta))
         {
             if (_execution.CanRun)
             {

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Toren.App.Diagnostics.Contracts;
@@ -7,6 +8,8 @@ using Toren.App.Documents.Contracts;
 using Toren.App.Documents.Models;
 using Toren.App.Layout.Contracts;
 using Toren.App.Layout.Models;
+using Toren.App.Telemetry.Contracts;
+using Toren.App.Telemetry.Models;
 using Toren.DotNet.Environment.Contracts;
 using Toren.DotNet.Environment.Models;
 using Toren.Language.CSharp.Models;
@@ -24,6 +27,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly IDocumentSessionStore _documentSessionStore;
     private readonly IDocumentDiagnosticsCoordinator _documentDiagnosticsCoordinator;
     private readonly IWorkspaceDiagnosticsCoordinator? _workspaceDiagnosticsCoordinator;
+    private int _workspaceDiagnosticsGeneration;
+    private readonly IPerformanceTelemetry? _performanceTelemetry;
     private readonly IWorkspaceLayoutStore? _workspaceLayoutStore;
     private readonly string _platformSummary = RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "macOS"
         : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows"
@@ -69,8 +74,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         DocumentHostViewModel documents,
         IWorkspaceDiagnosticsCoordinator? workspaceDiagnosticsCoordinator = null,
         Func<Task>? yieldToUserInterface = null,
-        IWorkspaceLayoutStore? workspaceLayoutStore = null)
+        IWorkspaceLayoutStore? workspaceLayoutStore = null,
+        IPerformanceTelemetry? performanceTelemetry = null)
     {
+        _performanceTelemetry = performanceTelemetry;
         _dotNetEnvironmentService = dotNetEnvironmentService ?? throw new ArgumentNullException(nameof(dotNetEnvironmentService));
         _dotNetSdkResolver = dotNetSdkResolver ?? throw new ArgumentNullException(nameof(dotNetSdkResolver));
         _workspaceClassifier = workspaceClassifier ?? throw new ArgumentNullException(nameof(workspaceClassifier));
@@ -160,10 +167,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             SetRecentWorkspaces(recent.Value);
             foreach (var workspace in recent.Value)
             {
+                var opening = Stopwatch.StartNew();
                 if (ActivateWorkspace(workspace, closeWelcome: false))
                 {
                     StatusText = $"Restored {workspace.DisplayName}";
                     await ExpandRootAsync(cancellationToken).ConfigureAwait(true);
+                    _performanceTelemetry?.Record(PerformanceMetrics.WorkspaceOpen, opening.Elapsed);
                     await RefreshWorkspaceSdkAsync(workspace, cancellationToken).ConfigureAwait(true);
                     break;
                 }
@@ -308,17 +317,40 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             .Where(document => Path.GetExtension(document.Path).Equals(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(document => new CSharpSourceDocument(document.Path, document.Text))
             .ToArray();
+        // Each finished project is shown right away. Reports are posted to the UI thread, so one
+        // can arrive after a newer pass started or after this pass completed; the generation
+        // discards those.
+        var generation = ++_workspaceDiagnosticsGeneration;
+        var analysis = Stopwatch.StartNew();
+        var firstProjectShown = false;
+        var projectCompleted = new Progress<IReadOnlyList<CSharpDocumentDiagnostics>>(partial =>
+        {
+            if (generation == _workspaceDiagnosticsGeneration
+                && Explorer.IsWorkspaceOpen
+                && WorkspacePath.Equals(workspacePath, StringComparison.Ordinal))
+            {
+                Problems.MergeWorkspaceFiles(partial);
+                if (!firstProjectShown)
+                {
+                    firstProjectShown = true;
+                    _performanceTelemetry?.Record(PerformanceMetrics.ProblemsFirstProject, analysis.Elapsed);
+                }
+            }
+        });
         var diagnostics = await _workspaceDiagnosticsCoordinator
-            .AnalyzeLatestAsync(workspacePath, openDocuments, cancellationToken)
+            .AnalyzeLatestAsync(workspacePath, openDocuments, projectCompleted, cancellationToken)
             .ConfigureAwait(true);
         if (diagnostics is null
+            || generation != _workspaceDiagnosticsGeneration
             || !Explorer.IsWorkspaceOpen
             || !WorkspacePath.Equals(workspacePath, StringComparison.Ordinal))
         {
             return;
         }
 
+        _workspaceDiagnosticsGeneration++;
         Problems.ReplaceWorkspace(diagnostics);
+        _performanceTelemetry?.Record(PerformanceMetrics.ProblemsComplete, analysis.Elapsed);
     }
 
     public async Task RefreshActiveDiagnosticsAsync(
@@ -426,12 +458,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private async Task<bool> OpenWorkspaceAsync(WorkspaceDescriptor workspace, CancellationToken cancellationToken)
     {
         await SaveWorkspaceLayoutAsync(cancellationToken).ConfigureAwait(true);
+        var opening = Stopwatch.StartNew();
         if (!ActivateWorkspace(workspace, closeWelcome: true))
         {
             return false;
         }
 
         await ExpandRootAsync(cancellationToken).ConfigureAwait(true);
+        _performanceTelemetry?.Record(PerformanceMetrics.WorkspaceOpen, opening.Elapsed);
         await LoadWorkspaceLayoutAsync(cancellationToken).ConfigureAwait(true);
         await RefreshWorkspaceSdkAsync(workspace, cancellationToken).ConfigureAwait(true);
         await RefreshWorkspaceDiagnosticsAsync(cancellationToken).ConfigureAwait(true);

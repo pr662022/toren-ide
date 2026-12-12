@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using Avalonia.Controls;
 using Avalonia.Input;
 using AvaloniaEdit;
 using AvaloniaEdit.CodeCompletion;
 using Toren.App.Editor.Models;
+using Toren.App.Telemetry.Contracts;
+using Toren.App.Telemetry.Models;
 using Toren.Language.CSharp.Contracts;
 using Toren.Language.CSharp.Models;
 
@@ -15,6 +18,7 @@ internal sealed class CSharpCompletionController
     private readonly ICSharpCompletionService _completionService;
     private readonly Func<CSharpSourceDocument?> _activeDocumentAccessor;
     private readonly Func<Task<CSharpSemanticContext?>> _semanticContextAccessor;
+    private readonly IPerformanceTelemetry? _telemetry;
     private CompletionWindow? _completionWindow;
     private CancellationTokenSource? _completionCancellation;
     private bool _detached;
@@ -23,8 +27,10 @@ internal sealed class CSharpCompletionController
         Window window,
         ICSharpCompletionService completionService,
         Func<CSharpSourceDocument?> activeDocumentAccessor,
-        Func<Task<CSharpSemanticContext?>> semanticContextAccessor)
+        Func<Task<CSharpSemanticContext?>> semanticContextAccessor,
+        IPerformanceTelemetry? telemetry)
     {
+        _telemetry = telemetry;
         _window = window ?? throw new ArgumentNullException(nameof(window));
         _completionService = completionService ?? throw new ArgumentNullException(nameof(completionService));
         _activeDocumentAccessor = activeDocumentAccessor ?? throw new ArgumentNullException(nameof(activeDocumentAccessor));
@@ -42,13 +48,15 @@ internal sealed class CSharpCompletionController
         Window window,
         ICSharpCompletionService completionService,
         Func<CSharpSourceDocument?> activeDocumentAccessor,
-        Func<Task<CSharpSemanticContext?>> semanticContextAccessor)
+        Func<Task<CSharpSemanticContext?>> semanticContextAccessor,
+        IPerformanceTelemetry? telemetry = null)
     {
         _ = new CSharpCompletionController(
             window,
             completionService,
             activeDocumentAccessor,
-            semanticContextAccessor);
+            semanticContextAccessor,
+            telemetry);
     }
 
     private async void TextArea_OnTextEntered(object? sender, TextInputEventArgs eventArgs)
@@ -96,6 +104,8 @@ internal sealed class CSharpCompletionController
         }
 
         CancelPendingCompletion();
+        // From the keystroke to the list being ready: project context plus Roslyn, what the user waits for.
+        var latency = Stopwatch.StartNew();
         var cancellation = new CancellationTokenSource();
         _completionCancellation = cancellation;
         var caretOffset = _editor.CaretOffset;
@@ -116,6 +126,7 @@ internal sealed class CSharpCompletionController
             return;
         }
 
+        _telemetry?.Record(PerformanceMetrics.Completion, latency.Elapsed);
         CloseCompletionWindow();
         var completionWindow = new CompletionWindow(_editor.TextArea);
         completionWindow.StartOffset = memberAccessTrigger

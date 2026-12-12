@@ -7,7 +7,7 @@ dotnet build scripts/performance-probe/PerformanceProbe.csproj -c Release
 dotnet scripts/performance-probe/bin/Release/net10.0/PerformanceProbe.dll /absolute/path/Target.sln /absolute/path/results.json
 ```
 
-All operations use the production services and real filesystem/MSBuild processes, composed the way the application composes them; the application is not started. Each sample records elapsed time, the number of SDK process invocations and the managed bytes allocated.
+All operations use the production services and real filesystem/MSBuild processes, composed the way the application composes them; the application is not started. Each sample records elapsed time, the number of SDK process invocations, the managed bytes allocated and the peak working set of the probe process during that sample.
 
 | Phase | Samples | What it measures |
 | --- | ---: | --- |
@@ -22,8 +22,12 @@ All operations use the production services and real filesystem/MSBuild processes
 | `problems_scope` | 3 | Problems scope index over the loaded graph |
 | `semantic_context_active_*` | 4 | The project context one editor request needs for the active document |
 | `semantic_context_workspace_warm` | 2 | Project contexts for workspace-wide diagnostics |
+| `completion_active_first` / `_warm` | 1 / 5 | IntelliSense after typing ".": the active document's project context plus Roslyn completion, as the editor runs it. The first sample is the project's first Roslyn request |
+| `completion_roslyn_only` | 5 | Roslyn completion alone on an already prepared context |
 | `diagnostics_active` | 5 | Context plus Roslyn diagnostics for the active document |
-| `diagnostics_workspace` | 2 | Context plus Roslyn diagnostics for every project |
+| `diagnostics_workspace` | 2 | Context plus Roslyn diagnostics for every project, one project after another |
+| `diagnostics_workspace_parallel_x<n>` | 2 | The same through `WorkspaceDiagnosticsCoordinator`, as the application runs it: up to `n` projects at a time, largest first |
+| `diagnostics_workspace_first_result_x<n>` | 2 | When the first project of that pass reported, i.e. when the Problems panel first updates |
 
 Options:
 
@@ -34,6 +38,8 @@ Options:
 - `--compare-evaluation` adds an `evaluation_equivalence` phase that evaluates the solution both ways and fails if any project differs.
 - `--compare-diagnostics` adds a `diagnostics_equivalence` phase that analyzes every document alone and fails if the result differs from whole-project analysis.
 - `--active-document <file name>` selects the document for the editor phases; the default is `ContentItem.cs`.
+- `--diagnostics-concurrency <count>` sets how many projects the coordinator analyzes at a time; the default is the application's, half the processors and at most three.
+- `--completion-at <line:column>` sets the completion caret (1-based). By default it is placed right after the first member access (`name.`) in the document body, where typing "." opens completion.
 
 The semantic and diagnostics phases need built project references. On a solution that is restored but not built they report the missing references, as the application does, and measure only the work up to that point.
 

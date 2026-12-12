@@ -2,7 +2,8 @@ using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace Toren.App.Debugging.ViewModels;
 
-public sealed partial class DebugWatchItemViewModel(string expression) : ObservableObject
+/// <summary>A watch expression; when its value is an object or collection it can be expanded like a local.</summary>
+public sealed partial class DebugWatchItemViewModel(string expression) : DebugExpandableViewModel
 {
     public string Expression { get; } = expression;
 

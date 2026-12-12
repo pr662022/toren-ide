@@ -26,6 +26,9 @@ using Toren.App.Packages.ViewModels;
 using Toren.App.Search.Contracts;
 using Toren.App.Search.Services;
 using Toren.App.Settings.Adapters;
+using Toren.App.Telemetry.Contracts;
+using Toren.App.Telemetry.Services;
+using Toren.App.Telemetry.ViewModels;
 using Toren.App.Terminal.Services;
 using Toren.App.Terminal.ViewModels;
 using Toren.App.Testing.Contracts;
@@ -273,6 +276,8 @@ public sealed partial class App : Application
                 cSharpSyntaxService,
                 CreateDiagnosticsContextAsync);
 
+        // Timings of this session for the Performance panel; kept in memory only.
+        IPerformanceTelemetry performanceTelemetry = new PerformanceTelemetry();
         viewModel = new MainWindowViewModel(
             dotNetEnvironmentService,
             dotNetSdkResolver,
@@ -284,7 +289,8 @@ public sealed partial class App : Application
             documentHost,
             workspaceDiagnosticsCoordinator,
             // Background priority runs after pending input and rendering.
-            static () => Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background).GetTask(), workspaceLayoutStore);
+            static () => Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background).GetTask(), workspaceLayoutStore,
+            performanceTelemetry);
         var mainWindow = new MainWindow(
             viewModel,
             new FileApplicationSettingsStore(Path.Combine(applicationDataDirectory, "settings.json")),
@@ -318,6 +324,10 @@ public sealed partial class App : Application
                 efCoreToolService,
                 dockerComposeService,
                 dockerComposeFileLocator));
+        PerformancePanelController.Attach(
+            mainWindow,
+            performanceTelemetry,
+            new PerformancePanelViewModel(performanceTelemetry));
         EnvironmentDoctorController.Attach(
             mainWindow,
             viewModel,
@@ -346,12 +356,19 @@ public sealed partial class App : Application
             workspaceTestDiscoveryService,
             new TestExplorerViewModel(dotNetTestRunService, dotNetTestDebugService),
             viewModel.SetStatus);
+        var debugSessionViewModel = new DebugSessionViewModel(debugSessionCoordinator);
         DebugSessionController.Attach(
             mainWindow,
             viewModel,
             debugSessionCoordinator,
-            new DebugSessionViewModel(debugSessionCoordinator),
-            viewModel.SetStatus);
+            debugSessionViewModel,
+            viewModel.SetStatus,
+            new StartDebuggingService(
+                workspaceExecution,
+                new MsBuildDotNetLaunchTargetResolver(processRunner),
+                debugSessionCoordinator,
+                debugSessionViewModel),
+            workspaceExecution);
         TerminalController.Attach(
             mainWindow,
             viewModel,
@@ -423,7 +440,8 @@ public sealed partial class App : Application
             mainWindow,
             cSharpCompletionService,
             GetActiveCSharpDocument,
-            GetActiveSemanticContextAsync);
+            GetActiveSemanticContextAsync,
+            performanceTelemetry);
         CSharpCodeActionController.Attach(
             mainWindow,
             cSharpCodeActionService,

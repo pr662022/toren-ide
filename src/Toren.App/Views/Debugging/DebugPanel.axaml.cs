@@ -111,6 +111,15 @@ internal sealed partial class DebugPanel : UserControl
         }
     }
 
+    private async void Threads_OnSelectionChanged(object? sender, SelectionChangedEventArgs eventArgs)
+    {
+        if (sender is ListBox { SelectedItem: DebugThreadItemViewModel thread }
+            && ViewModel is { } viewModel)
+        {
+            await viewModel.SelectThreadAsync(thread).ConfigureAwait(true);
+        }
+    }
+
     private async void StackFrames_OnDoubleTapped(object? sender, TappedEventArgs eventArgs)
     {
         if (sender is ListBox { SelectedItem: DebugStackFrame frame }
