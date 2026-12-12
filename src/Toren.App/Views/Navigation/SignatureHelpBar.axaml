@@ -1,0 +1,29 @@
+<UserControl x:Class="Toren.App.Views.Navigation.SignatureHelpBar"
+             x:ClassModifier="internal"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             HorizontalAlignment="Left"
+             VerticalAlignment="Bottom"
+             Margin="12"
+             MaxWidth="760"
+             IsHitTestVisible="False"
+             IsVisible="False">
+  <Border Background="{DynamicResource TorenSurfaceRaisedBrush}"
+          BorderBrush="{DynamicResource TorenBorderStrongBrush}"
+          BorderThickness="1"
+          CornerRadius="{StaticResource TorenControlRadius}"
+          Padding="10,6"
+          BoxShadow="0 4 14 0 #55000000">
+    <StackPanel Spacing="2">
+      <TextBlock TextWrapping="Wrap"
+                 FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                 FontSize="12"
+                 Foreground="{DynamicResource TorenTextBrush}">
+        <Run x:Name="BeforeRun" /><Run x:Name="ActiveRun" FontWeight="Bold" Foreground="{DynamicResource TorenAccentBrush}" /><Run x:Name="AfterRun" />
+      </TextBlock>
+      <TextBlock x:Name="OverloadText"
+                 FontSize="10.5"
+                 Foreground="{DynamicResource TorenTextSubtleBrush}" />
+    </StackPanel>
+  </Border>
+</UserControl>

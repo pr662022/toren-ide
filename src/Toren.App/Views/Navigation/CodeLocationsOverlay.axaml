@@ -1,0 +1,66 @@
+<UserControl x:Class="Toren.App.Views.Navigation.CodeLocationsOverlay"
+             x:ClassModifier="internal"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:navModels="clr-namespace:Toren.App.Navigation.Models"
+             HorizontalAlignment="Right"
+             VerticalAlignment="Top"
+             Margin="12,12,24,12"
+             Width="560"
+             IsVisible="False">
+  <UserControl.Styles>
+    <Style Selector="Border.code-locations-card">
+      <Setter Property="Background" Value="{DynamicResource TorenSurfaceRaisedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource TorenBorderStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="{StaticResource TorenCardRadius}" />
+      <Setter Property="Padding" Value="8" />
+      <Setter Property="BoxShadow" Value="0 7 22 0 #66000000" />
+    </Style>
+    <Style Selector="ListBox.code-locations-results">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="MaxHeight" Value="360" />
+    </Style>
+    <Style Selector="ListBox.code-locations-results > ListBoxItem">
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border Classes="code-locations-card">
+    <Grid RowDefinitions="Auto,Auto,*" RowSpacing="7">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <Path Classes="shell-icon" Data="{StaticResource TorenIconSearch}" Width="16" Height="16"
+              Fill="{DynamicResource TorenAccentBrush}" VerticalAlignment="Center" />
+        <TextBlock x:Name="TitleText" Classes="panel-heading" Text="Results" />
+      </StackPanel>
+      <TextBlock Grid.Row="1"
+                 Text="Enter or double-click to open · Esc to close"
+                 FontSize="10.5"
+                 Foreground="{DynamicResource TorenTextSubtleBrush}"
+                 Margin="2,0" />
+      <ListBox Grid.Row="2" x:Name="ResultsList"
+               Classes="code-locations-results"
+               DoubleTapped="ResultsList_OnDoubleTapped"
+               KeyDown="ResultsList_OnKeyDown">
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="navModels:CodeLocationItem">
+            <StackPanel Spacing="1">
+              <TextBlock Text="{Binding Text}"
+                         FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource TorenTextBrush}"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="{Binding Detail}"
+                         FontSize="10.5"
+                         Foreground="{DynamicResource TorenTextSubtleBrush}"
+                         TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Grid>
+  </Border>
+</UserControl>

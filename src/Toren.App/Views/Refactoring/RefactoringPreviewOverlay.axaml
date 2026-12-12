@@ -1,0 +1,89 @@
+<UserControl x:Class="Toren.App.Views.Refactoring.RefactoringPreviewOverlay"
+             x:ClassModifier="internal"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:refModels="clr-namespace:Toren.App.Refactoring.Models"
+             HorizontalAlignment="Center"
+             VerticalAlignment="Top"
+             Margin="24,36,24,24"
+             Width="860"
+             MaxWidth="1400"
+             IsVisible="False"
+             KeyDown="Overlay_OnKeyDown">
+  <UserControl.Styles>
+    <Style Selector="Border.refactoring-card">
+      <Setter Property="Background" Value="{DynamicResource TorenSurfaceRaisedBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource TorenBorderStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="{StaticResource TorenCardRadius}" />
+      <Setter Property="Padding" Value="12" />
+      <Setter Property="BoxShadow" Value="0 10 30 0 #77000000" />
+    </Style>
+    <Style Selector="Border.diff-line">
+      <Setter Property="Padding" Value="8,1" />
+    </Style>
+    <Style Selector="Border.diff-line.added">
+      <Setter Property="Background" Value="#2234A853" />
+    </Style>
+    <Style Selector="Border.diff-line.removed">
+      <Setter Property="Background" Value="#22E5484D" />
+    </Style>
+    <Style Selector="Border.diff-line.separator TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource TorenTextSubtleBrush}" />
+    </Style>
+  </UserControl.Styles>
+
+  <Border Classes="refactoring-card">
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="8">
+      <TextBlock x:Name="TitleText" Grid.Row="0" Classes="panel-heading" Text="Refactoring" />
+
+      <Grid x:Name="InputPanel" Grid.Row="1" ColumnDefinitions="Auto,*" ColumnSpacing="10">
+        <TextBlock x:Name="InputLabel" VerticalAlignment="Center"
+                   Foreground="{DynamicResource TorenTextMutedBrush}" />
+        <TextBox x:Name="InputBox" Grid.Column="1"
+                 FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                 KeyDown="InputBox_OnKeyDown"
+                 AutomationProperties.Name="Refactoring input" />
+      </Grid>
+
+      <TextBlock x:Name="MessageText" Grid.Row="2" TextWrapping="Wrap" FontSize="12"
+                 Foreground="{DynamicResource TorenTextMutedBrush}" />
+
+      <Grid Grid.Row="3" ColumnDefinitions="220,*" ColumnSpacing="8" MinHeight="120" MaxHeight="340">
+        <ListBox x:Name="FilesList" Grid.Column="0" Background="Transparent"
+                 SelectionChanged="FilesList_OnSelectionChanged">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="refModels:RefactoringFilePreview">
+              <TextBlock Text="{Binding Summary}" FontSize="12" TextTrimming="CharacterEllipsis" />
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <ScrollViewer Grid.Column="1"
+                      HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollBarVisibility="Auto"
+                      Background="{DynamicResource TorenBackgroundBrush}">
+          <ItemsControl x:Name="DiffList">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="refModels:DiffLine">
+                <Border Classes="diff-line"
+                        Classes.added="{Binding IsAdded}"
+                        Classes.removed="{Binding IsRemoved}"
+                        Classes.separator="{Binding IsSeparator}">
+                  <TextBlock Text="{Binding Display}"
+                             FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                             FontSize="12"
+                             Foreground="{DynamicResource TorenTextBrush}" />
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+      </Grid>
+
+      <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+        <Button x:Name="CancelButton" Content="Cancel" Click="CancelButton_OnClick" />
+        <Button x:Name="ApplyButton" Content="Apply" IsEnabled="False" Click="ApplyButton_OnClick" />
+      </StackPanel>
+    </Grid>
+  </Border>
+</UserControl>
