@@ -105,6 +105,88 @@ public sealed class RoslynIncrementalAnalysisTests
     }
 
     [Test]
+    public async Task AReferenceAddedOrRemovedBetweenRequestsIsSeen()
+    {
+        // The test assembly itself is the reference: Program uses one of its public types.
+        const string program = "public static class Program { public static object Get() => typeof(Toren.UnitTests.Language.RoslynIncrementalAnalysisTests); }";
+        var project = UniqueProject();
+        // Listing references replaces the default (everything the host process can load, which
+        // includes this assembly), so the core library has to be listed too.
+        var runtimeDirectory = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+        string[] core = [typeof(object).Assembly.Location, Path.Combine(runtimeDirectory, "System.Runtime.dll")];
+        string[] withReference = [.. core, typeof(RoslynIncrementalAnalysisTests).Assembly.Location];
+
+        var missing = await AnalyzeReusedAndFreshAsync(
+            project, [new("Program.cs", program)], context => context with { MetadataReferencePaths = core });
+        var referenced = await AnalyzeReusedAndFreshAsync(
+            project, [new("Program.cs", program)], context => context with { MetadataReferencePaths = withReference });
+        var removedAgain = await AnalyzeReusedAndFreshAsync(
+            project, [new("Program.cs", program)], context => context with { MetadataReferencePaths = core });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(missing, Is.Not.Empty, "the type should be unknown without the reference");
+            Assert.That(referenced, Is.Empty);
+            Assert.That(removedAgain, Is.EqualTo(missing));
+        });
+    }
+
+    [Test]
+    public async Task ADocumentAddedOrRemovedBetweenRequestsIsSeen()
+    {
+        const string program = "public static class Program { public static int Get() => Helper.Value; }";
+        const string helper = "public static class Helper { public static int Value => 1; }";
+        var project = UniqueProject();
+
+        var alone = await AnalyzeReusedAndFreshAsync(project, [new("Program.cs", program)], static context => context);
+        var withHelper = await AnalyzeReusedAndFreshAsync(
+            project, [new("Program.cs", program), new("Helper.cs", helper)], static context => context);
+        var aloneAgain = await AnalyzeReusedAndFreshAsync(project, [new("Program.cs", program)], static context => context);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(alone, Does.Contain("CS0103"));
+            Assert.That(withHelper, Is.Empty);
+            Assert.That(aloneAgain, Does.Contain("CS0103"));
+        });
+    }
+
+    [Test]
+    public async Task ChangedCompilationOptionsBetweenRequestsAreSeen()
+    {
+        const string program = "public static class Program { public static string Get() { string text = null; return text; } }";
+        var project = UniqueProject();
+
+        var oblivious = await AnalyzeReusedAndFreshAsync(project, [new("Program.cs", program)], static context => context);
+        var nullable = await AnalyzeReusedAndFreshAsync(
+            project, [new("Program.cs", program)], static context => context with { Nullable = "enable" });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(oblivious, Does.Not.Contain("CS8600"));
+            Assert.That(nullable, Does.Contain("CS8600"));
+        });
+    }
+
+    /// <summary>
+    /// Analyzes Program.cs once with the project's reused state and once from scratch, asserts both
+    /// agree, and returns the compiler diagnostic ids.
+    /// </summary>
+    private static async Task<string> AnalyzeReusedAndFreshAsync(
+        string project,
+        CSharpSourceDocument[] documents,
+        Func<CSharpSemanticContext, CSharpSemanticContext> configure)
+    {
+        var service = new RoslynCSharpDiagnosticService();
+        var context = configure(new CSharpSemanticContext("Program.cs", documents));
+        var reused = await service.AnalyzeAsync(context with { ProjectPath = project });
+        var fresh = await service.AnalyzeAsync(context);
+        Assert.That(JsonSerializer.Serialize(reused), Is.EqualTo(JsonSerializer.Serialize(fresh)));
+        return string.Join(",", reused.Where(static diagnostic => diagnostic.Id.StartsWith("CS", StringComparison.Ordinal))
+            .Select(static diagnostic => diagnostic.Id));
+    }
+
+    [Test]
     public async Task SourceGeneratorsSeeEditedSourcesAndRewrittenAdditionalFiles()
     {
         var directory = Path.Combine(Path.GetTempPath(), $"toren-generator-{Guid.NewGuid():N}");

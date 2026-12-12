@@ -24,6 +24,8 @@ All operations use the production services and real filesystem/MSBuild processes
 | `semantic_context_workspace_warm` | 2 | Project contexts for workspace-wide diagnostics |
 | `completion_active_first` / `_warm` | 1 / 5 | IntelliSense after typing ".": the active document's project context plus Roslyn completion, as the editor runs it. The first sample is the project's first Roslyn request |
 | `completion_roslyn_only` | 5 | Roslyn completion alone on an already prepared context |
+| `completion_after_edit` | 8 | Completion after the active document's text changed, as after each keystroke |
+| `diagnostics_active_after_edit` | 8 | Diagnostics for the active document after its text changed |
 | `diagnostics_active` | 5 | Context plus Roslyn diagnostics for the active document |
 | `diagnostics_workspace` | 2 | Context plus Roslyn diagnostics for every project, one project after another |
 | `diagnostics_workspace_parallel_x<n>` | 2 | The same through `WorkspaceDiagnosticsCoordinator`, as the application runs it: up to `n` projects at a time, largest first |

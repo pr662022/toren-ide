@@ -270,8 +270,34 @@ if (completionContext is not null)
     });
 }
 
+// Typing: every request sees new text in the active document, as after each keystroke. A comment
+// is appended, so the completion position and the diagnostics stay the same while the project's
+// compilation has to take the edited document into account.
+for (var i = 0; i < 8; i++)
+{
+    var edited = activeDocument with { Text = activeDocument.Text + $"\n// edit {i}\n" };
+    await Measure("completion_after_edit", async () =>
+    {
+        var context = await contexts.CreateAsync(solution, edited, [edited], timeout.Token);
+        if (context is null) return (false, 0, "No context");
+        var items = await completion.GetCompletionsAsync(context, completionLine, completionColumn, timeout.Token);
+        return (items.Count > 0, items.Count, items.Count > 0 ? null : "No completion items");
+    });
+}
+
 // Roslyn analysis on top of the contexts: what one diagnostics pass costs once project data is ready.
 var diagnostics = new RoslynCSharpDiagnosticService();
+for (var i = 0; i < 8; i++)
+{
+    var edited = activeDocument with { Text = activeDocument.Text + $"\n// diagnostics edit {i}\n" };
+    await Measure("diagnostics_active_after_edit", async () =>
+    {
+        var context = await contexts.CreateAsync(solution, edited, [edited], timeout.Token);
+        if (context is null) return (false, 0, "No context");
+        return (true, (await diagnostics.AnalyzeAsync(context, timeout.Token)).Count, (string?)null);
+    });
+}
+
 for (var i = 0; i < 5; i++) await Measure("diagnostics_active", async () =>
 {
     var context = await contexts.CreateAsync(solution, activeDocument, [activeDocument], timeout.Token);
