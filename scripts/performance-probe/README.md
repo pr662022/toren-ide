@@ -22,6 +22,8 @@ All operations use the production services and real filesystem/MSBuild processes
 | `problems_scope` | 3 | Problems scope index over the loaded graph |
 | `semantic_context_active_*` | 4 | The project context one editor request needs for the active document |
 | `semantic_context_workspace_warm` | 2 | Project contexts for workspace-wide diagnostics |
+| `completion_active_first` / `_warm` | 1 / 5 | IntelliSense after typing ".": the active document's project context plus Roslyn completion, as the editor runs it. The first sample is the project's first Roslyn request |
+| `completion_roslyn_only` | 5 | Roslyn completion alone on an already prepared context |
 | `diagnostics_active` | 5 | Context plus Roslyn diagnostics for the active document |
 | `diagnostics_workspace` | 2 | Context plus Roslyn diagnostics for every project |
 
@@ -34,6 +36,7 @@ Options:
 - `--compare-evaluation` adds an `evaluation_equivalence` phase that evaluates the solution both ways and fails if any project differs.
 - `--compare-diagnostics` adds a `diagnostics_equivalence` phase that analyzes every document alone and fails if the result differs from whole-project analysis.
 - `--active-document <file name>` selects the document for the editor phases; the default is `ContentItem.cs`.
+- `--completion-at <line:column>` sets the completion caret (1-based). By default it is placed right after the first member access (`name.`) in the document body, where typing "." opens completion.
 
 The semantic and diagnostics phases need built project references. On a solution that is restored but not built they report the missing references, as the application does, and measure only the work up to that point.
 

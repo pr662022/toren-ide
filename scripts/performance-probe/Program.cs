@@ -18,7 +18,7 @@ using Toren.Workspaces.Services;
 
 if (args.Length < 2)
 {
-    Console.Error.WriteLine("Usage: PerformanceProbe <solution> <output.json> [--skip-graph] [--skip-overlap] [--per-project] [--nodes <count>] [--compare-evaluation] [--compare-diagnostics] [--active-document <file name>]");
+    Console.Error.WriteLine("Usage: PerformanceProbe <solution> <output.json> [--skip-graph] [--skip-overlap] [--per-project] [--nodes <count>] [--compare-evaluation] [--compare-diagnostics] [--active-document <file name>] [--completion-at <line:column>]");
     return;
 }
 
@@ -228,6 +228,31 @@ for (var i = 0; i < 2; i++) await Measure("semantic_context_workspace_warm", asy
         result is null ? "No contexts" : result.ProjectSystemError.IsNone ? null : result.ProjectSystemError.Message);
 });
 
+// IntelliSense as the editor runs it after a "." is typed, measured before any diagnostics pass so
+// the first sample is the first Roslyn request for the project: the project context for the active
+// document, then Roslyn completion at the caret. The roslyn_only row repeats
+// completion on a ready context to separate Roslyn's share from preparing the context.
+var completion = new RoslynCSharpCompletionService();
+var (completionLine, completionColumn) = FindCompletionPosition(activeDocument.Text, args);
+Console.WriteLine($"Completion position: {Path.GetFileName(activePath)} {completionLine}:{completionColumn}");
+CSharpSemanticContext? completionContext = null;
+for (var i = 0; i < 6; i++) await Measure(i == 0 ? "completion_active_first" : "completion_active_warm", async () =>
+{
+    var context = await contexts.CreateAsync(solution, activeDocument, [activeDocument], timeout.Token);
+    if (context is null) return (false, 0, "No context");
+    completionContext = context;
+    var items = await completion.GetCompletionsAsync(context, completionLine, completionColumn, timeout.Token);
+    return (items.Count > 0, items.Count, items.Count > 0 ? null : "No completion items");
+});
+if (completionContext is not null)
+{
+    for (var i = 0; i < 5; i++) await Measure("completion_roslyn_only", async () =>
+    {
+        var items = await completion.GetCompletionsAsync(completionContext, completionLine, completionColumn, timeout.Token);
+        return (items.Count > 0, items.Count, items.Count > 0 ? null : "No completion items");
+    });
+}
+
 // Roslyn analysis on top of the contexts: what one diagnostics pass costs once project data is ready.
 var diagnostics = new RoslynCSharpDiagnosticService();
 for (var i = 0; i < 5; i++) await Measure("diagnostics_active", async () =>
@@ -275,6 +300,34 @@ if (args.Contains("--compare-diagnostics"))
 }
 
 Save();
+
+// The caret right after the first member access in the document body ("name." followed by an
+// identifier), where typing "." opens completion. --completion-at <line:column> overrides it.
+static (int Line, int Column) FindCompletionPosition(string text, string[] arguments)
+{
+    var option = Array.IndexOf(arguments, "--completion-at");
+    if (option >= 0 && option + 1 < arguments.Length)
+    {
+        var parts = arguments[option + 1].Split(':');
+        return (int.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture),
+            int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    var start = Math.Max(text.IndexOf('{', StringComparison.Ordinal), 0);
+    for (var offset = start; offset + 1 < text.Length; offset++)
+    {
+        if (text[offset] == '.' && offset > 0
+            && (char.IsLetterOrDigit(text[offset - 1]) || text[offset - 1] == '_' || text[offset - 1] == ')')
+            && (char.IsLetter(text[offset + 1]) || text[offset + 1] == '_'))
+        {
+            var lineStart = text.LastIndexOf('\n', offset) + 1;
+            var line = 1 + text.AsSpan(0, offset).Count('\n');
+            return (line, offset + 1 - lineStart + 1);
+        }
+    }
+
+    return (1, 1);
+}
 
 sealed record Sample(string Phase, double Milliseconds, bool Success, int ResultCount, int ProcessCalls, double AllocatedMb, string? Error);
 
