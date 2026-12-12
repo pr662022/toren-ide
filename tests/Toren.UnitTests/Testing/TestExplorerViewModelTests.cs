@@ -49,6 +49,36 @@ public sealed class TestExplorerViewModelTests
     }
 
     [Test]
+    public void ProjectsAndTestsAreListedAsOneFlatListEachProjectFollowedByItsTests()
+    {
+        var first = new WorkspaceTestProjectDiscovery(
+            Path.GetFullPath(Path.Combine("repo", "ATests.csproj")),
+            "A.Tests",
+            [new DotNetTestCase("A.One", "One"), new DotNetTestCase("A.Two", "Two")]);
+        var second = new WorkspaceTestProjectDiscovery(
+            Path.GetFullPath(Path.Combine("repo", "BTests.csproj")),
+            "B.Tests",
+            [],
+            "Discovery failed.");
+        using var viewModel = new TestExplorerViewModel(new SequencedTestRunService(0));
+
+        viewModel.Replace([first, second]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(viewModel.Rows, Has.Count.EqualTo(4));
+            Assert.That(viewModel.Rows[0], Is.EqualTo(new TestExplorerProjectRow(first)));
+            Assert.That(viewModel.Rows[1], Is.EqualTo(new TestExplorerTestRow(first, first.Tests[0])));
+            Assert.That(viewModel.Rows[2], Is.EqualTo(new TestExplorerTestRow(first, first.Tests[1])));
+            Assert.That(((TestExplorerProjectRow)viewModel.Rows[3]).HasError, Is.True);
+        });
+
+        viewModel.SetError("Restore failed.");
+
+        Assert.That(viewModel.Rows, Is.Empty);
+    }
+
+    [Test]
     public async Task DebugTestPublishesAttachProcessAndCompletesSession()
     {
         var test = new DotNetTestCase(

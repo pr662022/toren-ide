@@ -1,7 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.VisualTree;
 using Toren.App.Testing.Models;
 using Toren.App.Testing.ViewModels;
 using Toren.DotNet.Testing.Models;
@@ -83,24 +82,13 @@ internal sealed partial class TestExplorerPanel : UserControl
     {
         project = null!;
         test = null!;
-        if (sender is not Button { DataContext: DotNetTestCase selectedTest } button)
+        if (sender is not Button { DataContext: TestExplorerTestRow row })
         {
             return false;
         }
 
-        var selectedProject = button
-            .GetVisualAncestors()
-            .OfType<Control>()
-            .Select(static control => control.DataContext)
-            .OfType<WorkspaceTestProjectDiscovery>()
-            .FirstOrDefault();
-        if (selectedProject is null)
-        {
-            return false;
-        }
-
-        project = selectedProject;
-        test = selectedTest;
+        project = row.Project;
+        test = row.Test;
         return true;
     }
 }

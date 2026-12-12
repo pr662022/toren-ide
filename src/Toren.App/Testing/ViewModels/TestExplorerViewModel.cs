@@ -36,6 +36,13 @@ public sealed partial class TestExplorerViewModel(
 
     public ObservableCollection<WorkspaceTestProjectDiscovery> Projects { get; } = new();
 
+    /// <summary>
+    /// The projects and their tests as one flat list for the panel. Replaced as a whole, so a new
+    /// discovery is one list change rather than one per test.
+    /// </summary>
+    [ObservableProperty]
+    private IReadOnlyList<TestExplorerRow> _rows = [];
+
     public ObservableCollection<TestRunOutputLineViewModel> OutputLines { get; } = new();
 
     public bool HasProjects => Projects.Count > 0;
@@ -74,6 +81,7 @@ public sealed partial class TestExplorerViewModel(
         }
 
         ClearFailedProjects();
+        RebuildRows();
         IsLoading = false;
         StatusText = Projects.Count == 0
             ? "No test projects found."
@@ -86,6 +94,7 @@ public sealed partial class TestExplorerViewModel(
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
         Projects.Clear();
         ClearFailedProjects();
+        RebuildRows();
         IsLoading = false;
         StatusText = message;
         NotifyCollectionSummary();
@@ -96,6 +105,7 @@ public sealed partial class TestExplorerViewModel(
         Stop();
         Projects.Clear();
         ClearFailedProjects();
+        RebuildRows();
         OutputLines.Clear();
         IsLoading = false;
         StatusText = "Open a workspace to discover tests.";
@@ -349,6 +359,18 @@ public sealed partial class TestExplorerViewModel(
 
         IsRunning = false;
         OnPropertyChanged(nameof(CanRerunFailedProjects));
+    }
+
+    private void RebuildRows()
+    {
+        var rows = new List<TestExplorerRow>(Projects.Count + Projects.Sum(static project => project.Tests.Count));
+        foreach (var project in Projects)
+        {
+            rows.Add(new TestExplorerProjectRow(project));
+            rows.AddRange(project.Tests.Select(test => new TestExplorerTestRow(project, test)));
+        }
+
+        Rows = rows;
     }
 
     private void ClearFailedProjects()
