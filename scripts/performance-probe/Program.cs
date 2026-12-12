@@ -31,7 +31,8 @@ var files = new FileSystemWorkspaceFileProvider();
 IReadOnlyList<WorkspaceFileEntry> index = [];
 var process = Process.GetCurrentProcess();
 long peak = 0;
-using var timer = new Timer(_ => { try { process.Refresh(); Interlocked.Exchange(ref peak, Math.Max(Interlocked.Read(ref peak), process.WorkingSet64)); } catch (InvalidOperationException) { } }, null, 0, 100);
+long phasePeak = 0;
+using var timer = new Timer(_ => { try { process.Refresh(); Interlocked.Exchange(ref peak, Math.Max(Interlocked.Read(ref peak), process.WorkingSet64)); Interlocked.Exchange(ref phasePeak, Math.Max(Interlocked.Read(ref phasePeak), process.WorkingSet64)); } catch (InvalidOperationException) { } }, null, 0, 100);
 var serializerOptions = new JsonSerializerOptions { WriteIndented = true };
 double? graphStringPayloadMb = null;
 void Save() => File.WriteAllText(output, JsonSerializer.Serialize(new { solution, utc = DateTime.UtcNow, samples, peakProcessRssMb = peak / 1048576.0, graphStringPayloadMb }, serializerOptions));
@@ -39,13 +40,15 @@ async Task Measure(string phase, Func<Task<(bool Ok, int Count, string? Error)>>
 {
     var before = runner.Calls;
     var allocatedBefore = GC.GetTotalAllocatedBytes();
+    process.Refresh();
+    Interlocked.Exchange(ref phasePeak, process.WorkingSet64);
     var watch = Stopwatch.StartNew();
     bool ok; int count; string? error;
     try { (ok, count, error) = await operation(); }
     catch (OperationCanceledException) { ok = false; count = 0; error = "Cancelled after the measurement limit"; }
     watch.Stop();
     var sample = new Sample(phase, watch.Elapsed.TotalMilliseconds, ok, count, runner.Calls - before,
-        (GC.GetTotalAllocatedBytes() - allocatedBefore) / 1048576.0, error);
+        (GC.GetTotalAllocatedBytes() - allocatedBefore) / 1048576.0, error, Interlocked.Read(ref phasePeak) / 1048576.0);
     samples.Add(sample); Save();
     Console.WriteLine(JsonSerializer.Serialize(sample));
 }
@@ -271,6 +274,32 @@ for (var i = 0; i < 2; i++) await Measure("diagnostics_workspace", async () =>
     return (result.ProjectSystemError.IsNone, count, result.ProjectSystemError.IsNone ? null : result.ProjectSystemError.Message);
 });
 
+// Workspace diagnostics as the application runs them: through the coordinator, projects in
+// parallel up to its limit, each reported as it finishes. "first_result" is when the Problems
+// panel shows its first project; the pass row is when it is complete.
+var concurrency = Array.IndexOf(args, "--diagnostics-concurrency") is var concurrencyOption and >= 0 && concurrencyOption + 1 < args.Length
+    ? int.Parse(args[concurrencyOption + 1], System.Globalization.CultureInfo.InvariantCulture)
+    : WorkspaceDiagnosticsCoordinator.DefaultMaxConcurrentProjects;
+Console.WriteLine($"Workspace diagnostics concurrency: {concurrency} (processors: {Environment.ProcessorCount})");
+using (var coordinator = new WorkspaceDiagnosticsCoordinator(contexts, diagnostics, new RoslynCSharpSyntaxService(), concurrency))
+{
+    for (var i = 0; i < 2; i++)
+    {
+        var clock = new Stopwatch();
+        var first = new FirstReport(clock);
+        await Measure($"diagnostics_workspace_parallel_x{concurrency}", async () =>
+        {
+            clock.Start();
+            var snapshot = await coordinator.AnalyzeLatestAsync(solution, [activeDocument], first, timeout.Token);
+            if (snapshot is null) return (false, 0, "No snapshot");
+            var count = snapshot.DocumentDiagnostics.Sum(static document => document.Diagnostics.Count);
+            return (snapshot.WorkspaceDiagnostics.Count == 0, count, snapshot.WorkspaceDiagnostics.Count == 0 ? null : snapshot.WorkspaceDiagnostics[0].Message);
+        });
+        samples.Add(new Sample($"diagnostics_workspace_first_result_x{concurrency}", first.Milliseconds ?? -1, first.Milliseconds is not null, 0, 0, 0, null));
+        Save();
+    }
+}
+
 if (args.Contains("--compare-diagnostics"))
 {
     // Verifies that analyzing one document alone reports what whole-project analysis reports for it.
@@ -329,7 +358,20 @@ static (int Line, int Column) FindCompletionPosition(string text, string[] argum
     return (1, 1);
 }
 
-sealed record Sample(string Phase, double Milliseconds, bool Success, int ResultCount, int ProcessCalls, double AllocatedMb, string? Error);
+sealed record Sample(string Phase, double Milliseconds, bool Success, int ResultCount, int ProcessCalls, double AllocatedMb, string? Error, double PeakRssMb = 0);
+
+/// <summary>Remembers when the first project of a workspace pass reported, on the reporting thread.</summary>
+sealed class FirstReport(Stopwatch clock) : IProgress<IReadOnlyList<CSharpDocumentDiagnostics>>
+{
+    private long _firstTicks = -1;
+
+    public double? Milliseconds => Interlocked.Read(ref _firstTicks) is var ticks and >= 0
+        ? TimeSpan.FromTicks(ticks).TotalMilliseconds
+        : null;
+
+    public void Report(IReadOnlyList<CSharpDocumentDiagnostics> value) =>
+        Interlocked.CompareExchange(ref _firstTicks, clock.Elapsed.Ticks, -1);
+}
 
 sealed class CountingRunner : IProcessRunner
 {
