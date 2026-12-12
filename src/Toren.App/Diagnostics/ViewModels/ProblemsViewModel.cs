@@ -170,6 +170,30 @@ public sealed partial class ProblemsViewModel : ObservableObject
         Rebuild();
     }
 
+    /// <summary>
+    /// Replaces the diagnostics of the given files and keeps every other file's, as each project of
+    /// a workspace pass finishes. Workspace-level diagnostics are left to <see cref="ReplaceWorkspace(WorkspaceDiagnosticsSnapshot)"/>,
+    /// which also drops files the finished pass no longer reports.
+    /// </summary>
+    public void MergeWorkspaceFiles(IReadOnlyList<CSharpDocumentDiagnostics> diagnosticsByFile)
+    {
+        ArgumentNullException.ThrowIfNull(diagnosticsByFile);
+        if (diagnosticsByFile.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var documentDiagnostics in diagnosticsByFile)
+        {
+            var normalizedPath = Path.GetFullPath(documentDiagnostics.FilePath);
+            _itemsByFile[normalizedPath] = documentDiagnostics.Diagnostics
+                .Select(diagnostic => new ProblemItemViewModel(normalizedPath, diagnostic))
+                .ToList();
+        }
+
+        Rebuild();
+    }
+
     public void ReplaceSupplemental(
         string sourceKey,
         IReadOnlyList<ProblemDiagnostic> diagnostics)

@@ -24,6 +24,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly IDocumentSessionStore _documentSessionStore;
     private readonly IDocumentDiagnosticsCoordinator _documentDiagnosticsCoordinator;
     private readonly IWorkspaceDiagnosticsCoordinator? _workspaceDiagnosticsCoordinator;
+    private int _workspaceDiagnosticsGeneration;
     private readonly IWorkspaceLayoutStore? _workspaceLayoutStore;
     private readonly string _platformSummary = RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "macOS"
         : RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows"
@@ -308,16 +309,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             .Where(document => Path.GetExtension(document.Path).Equals(".cs", StringComparison.OrdinalIgnoreCase))
             .Select(document => new CSharpSourceDocument(document.Path, document.Text))
             .ToArray();
+        // Each finished project is shown right away. Reports are posted to the UI thread, so one
+        // can arrive after a newer pass started or after this pass completed; the generation
+        // discards those.
+        var generation = ++_workspaceDiagnosticsGeneration;
+        var projectCompleted = new Progress<IReadOnlyList<CSharpDocumentDiagnostics>>(partial =>
+        {
+            if (generation == _workspaceDiagnosticsGeneration
+                && Explorer.IsWorkspaceOpen
+                && WorkspacePath.Equals(workspacePath, StringComparison.Ordinal))
+            {
+                Problems.MergeWorkspaceFiles(partial);
+            }
+        });
         var diagnostics = await _workspaceDiagnosticsCoordinator
-            .AnalyzeLatestAsync(workspacePath, openDocuments, cancellationToken)
+            .AnalyzeLatestAsync(workspacePath, openDocuments, projectCompleted, cancellationToken)
             .ConfigureAwait(true);
         if (diagnostics is null
+            || generation != _workspaceDiagnosticsGeneration
             || !Explorer.IsWorkspaceOpen
             || !WorkspacePath.Equals(workspacePath, StringComparison.Ordinal))
         {
             return;
         }
 
+        _workspaceDiagnosticsGeneration++;
         Problems.ReplaceWorkspace(diagnostics);
     }
 
