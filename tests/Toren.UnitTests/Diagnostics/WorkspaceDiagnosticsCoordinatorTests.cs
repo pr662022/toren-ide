@@ -105,7 +105,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         await service.WaitForStartedAsync(2);
         await Task.Delay(100);
 
-        Assert.That(service.Started, Has.Count.EqualTo(2), "a third project started while two were running");
+        Assert.That(service.Started, Has.Length.EqualTo(2), "a third project started while two were running");
 
         service.ReleaseAll();
         var result = await analysis;
@@ -113,7 +113,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         Assert.Multiple(() =>
         {
             Assert.That(result, Is.Not.Null);
-            Assert.That(service.Started, Has.Count.EqualTo(5));
+            Assert.That(service.Started, Has.Length.EqualTo(5));
             Assert.That(service.MaxRunning, Is.EqualTo(2));
             Assert.That(result!.DocumentDiagnostics, Has.Count.EqualTo(5));
         });
@@ -193,7 +193,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         Assert.Multiple(() =>
         {
             Assert.That(result, Is.Not.Null);
-            Assert.That(reports.Reports, Has.Count.EqualTo(2));
+            Assert.That(reports.Reports, Has.Length.EqualTo(2));
         });
     }
 
@@ -219,7 +219,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         Assert.Multiple(() =>
         {
             Assert.That(result, Is.Null);
-            Assert.That(service.Started, Has.Count.EqualTo(1));
+            Assert.That(service.Started, Has.Length.EqualTo(1));
             Assert.That(reports.Reports, Is.Empty);
         });
     }
@@ -251,7 +251,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         private bool _releaseAll;
         private int _running;
 
-        public IReadOnlyList<string> Started
+        public string[] Started
         {
             get
             {
@@ -320,7 +320,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         public async Task WaitForStartedAsync(int count)
         {
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (Started.Count < count)
+            while (Started.Length < count)
             {
                 Assert.That(DateTime.UtcNow, Is.LessThan(deadline), $"{count} projects did not start");
                 await Task.Delay(10);
@@ -352,7 +352,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
     {
         private readonly List<IReadOnlyList<CSharpDocumentDiagnostics>> _reports = [];
 
-        public IReadOnlyList<IReadOnlyList<CSharpDocumentDiagnostics>> Reports
+        public IReadOnlyList<CSharpDocumentDiagnostics>[] Reports
         {
             get
             {
@@ -374,7 +374,7 @@ public sealed class WorkspaceDiagnosticsCoordinatorTests
         public async Task WaitForCountAsync(int count)
         {
             var deadline = DateTime.UtcNow.AddSeconds(10);
-            while (Reports.Count < count)
+            while (Reports.Length < count)
             {
                 Assert.That(DateTime.UtcNow, Is.LessThan(deadline), $"{count} reports did not arrive");
                 await Task.Delay(10);

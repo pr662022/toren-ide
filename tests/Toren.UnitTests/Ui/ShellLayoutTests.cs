@@ -67,7 +67,7 @@ public sealed class ShellLayoutTests
         {
             var tabs = ((Control)content!).GetLogicalDescendants().OfType<TabControl>().Single(control => control.Name == "ToolTabs");
             Assert.That(tabs, Is.Not.Null);
-            Assert.That(tabs.Items.Count, Is.EqualTo(5));
+            Assert.That(tabs.Items.Count, Is.EqualTo(6));
             Assert.That(tabs.Items.OfType<TabItem>().Count(item => item.Content is Toren.App.Views.Terminal.TerminalPanel), Is.EqualTo(1));
             Capture(host, width, height, light, $"sidebar{sidebarWidth}-welcome");
 
