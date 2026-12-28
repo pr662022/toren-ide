@@ -2,7 +2,7 @@
 
 Measured on macOS arm64 on 1 October 2026, using a Mac mini with an Apple M4 (10 cores), 16 GB RAM and .NET SDK 10.0.100.
 
-This document records three passes on the same machine and checkout. The [first review](#first-review) found that project evaluation dominated workspace opening. The [second pass](#second-pass-shared-snapshot-and-batch-evaluation) removed most of that cost; its design is recorded in [ADR-0011](../decisions/0011-shared-project-snapshot-and-batch-evaluation.md). The [third pass](#third-pass-editor-analysis-and-application-level-opening) measured workspace opening through the application itself and reduced the cost of C# analysis per editor request.
+This document records four passes on the same machine and checkout. The [first review](#first-review) found that project evaluation dominated workspace opening. The [second pass](#second-pass-shared-snapshot-and-batch-evaluation) removed most of that cost; its design is recorded in [ADR-0011](../decisions/0011-shared-project-snapshot-and-batch-evaluation.md). The [third pass](#third-pass-editor-analysis-and-application-level-opening) measured workspace opening through the application itself and reduced the cost of C# analysis per editor request. The [fourth pass](#fourth-pass-windows-workspace-diagnostics-test-explorer-and-the-performance-panel) adds Windows measurements, concurrent workspace diagnostics, a virtualized Test Explorer and an in-app Performance panel, and records two optimizations that were measured and not kept.
 
 ## Workload and method
 
@@ -174,3 +174,89 @@ The probe's `--compare-diagnostics` option analyzes every document of a solution
 - One machine and one operating system. The test suite, including the tests that run the real SDK, passes on Windows, macOS and Linux in CI, but performance was measured on macOS only.
 - The Explorer tree is still not virtualized; a node with thousands of children takes proportionally longer to complete.
 
+
+## Fourth pass: Windows, workspace diagnostics, Test Explorer and the Performance panel
+
+Measured on Windows 11 (x64 laptop) in December 2026 with .NET SDK 10. The workload is the Toren solution itself, 11 projects, built, with `WorkspaceTreeService.cs` as the active document. Earlier passes measured macOS only; these are the first Windows figures. They come from one machine, with few samples per phase, and OS caches were not flushed.
+
+The probe was run as:
+
+```sh
+dotnet scripts/performance-probe/bin/Release/net10.0/PerformanceProbe.dll <repo>/Toren.slnx <out>.json \
+  --skip-overlap --active-document WorkspaceTreeService.cs [--open-document-first]
+```
+
+### Baseline on Windows
+
+| Operation | Median |
+| --- | ---: |
+| Solution project tree | 0.31 s, 1 invocation |
+| Cold project graph (3 samples) | 3.24 s, 3 invocations |
+| Project list alone (3 samples) | 1.44 s, 2 invocations |
+| Repeated graph request, inputs unchanged | 14 ms |
+| Project context for one editor request | 38–57 ms |
+| Diagnostics for the active document | 364 ms |
+| Diagnostics for the workspace, one project after another (2 samples) | 18.9–27.7 s, 3.6 GB allocated |
+
+Opening a solution is therefore not where Windows users wait: the project list arrives in about 1.4 s and the graph in about 3.2 s, both in the background, and a repeated request is served from the snapshot. No persistent cache was added (see below).
+
+### Workspace diagnostics: concurrent, shown as each project finishes
+
+The workspace pass analyzed projects one after another and showed nothing in the Problems panel until all were done. `WorkspaceDiagnosticsCoordinator` now analyzes up to `min(processors / 2, 3)` projects at a time, largest first, and reports each project's diagnostics as soon as it finishes; the Problems panel merges them in and the completed pass then replaces the whole set, so files the pass no longer reports are cleared. The final snapshot is combined in project order, exactly as the sequential pass combined it, and a generation counter discards reports from a pass that has been superseded. The concurrency limit exists because each project in flight holds a full compilation.
+
+Same run, same machine, concurrency 3:
+
+| Workspace diagnostics | One project at a time | Concurrent |
+| --- | ---: | ---: |
+| First project in the Problems panel | 18.9–27.7 s (only at the end) | 1.15–1.21 s |
+| Whole workspace | 19.4–27.7 s | 11.8–12.3 s |
+| Diagnostics reported | 1,187 | 1,187 |
+| Peak working set during the pass | 654–700 MB | 821–858 MB |
+
+The total cannot fall below the largest project (Toren.App, 154 files), which is why it starts first. The probe phases are `diagnostics_workspace`, `diagnostics_workspace_parallel_x<n>` and `diagnostics_workspace_first_result_x<n>`; `--diagnostics-concurrency` changes the limit.
+
+### Test Explorer with many tests
+
+The panel nested an `ItemsControl` of tests inside an `ItemsControl` of projects inside a `ScrollViewer`, so every test created its controls when discovery finished. It is now one virtualized `ListBox` over a flat list of project headings and tests, replaced as a whole. `TestExplorerScalingProbe` (tests/Toren.UnitTests/Ui, explicit) measures it headless, 20 projects:
+
+| Tests | Before: display / buttons / managed memory | After: display / buttons / managed memory |
+| ---: | ---: | ---: |
+| 500 | 2.62 s / 1,009 / 106 MB | 0.36 s / 25 / 2.5 MB |
+| 2,000 | 4.04 s / 4,009 / 412 MB | 0.05 s / 25 / 2.5 MB |
+| 5,000 | 8.06 s / 10,009 / 1,025 MB | 0.07 s / 25 / 3.2 MB |
+
+Scrolling to the end now creates the lines it reaches, 73–84 ms instead of 4–7 ms; that is the trade virtualization makes.
+
+### Performance panel
+
+A Performance tab in the tool panel shows, for this session only, the working set, .NET heap, bytes allocated and garbage collections of the Toren process, refreshed every second while the tab is visible, and the count, last, median and slowest time of: opening a workspace until the Explorer is ready, the first project of a Problems pass, the whole Problems pass, and IntelliSense completion from the keystroke to a ready list. Timings are kept in memory (the last 100 per operation) and are never persisted or sent anywhere.
+
+### IntelliSense: measured, no warm-up added
+
+The probe gained `completion_active_first`, `completion_active_warm` and `completion_roslyn_only`. In a fresh process the first completion took 1.87–2.50 s and later ones 62–80 ms, of which Roslyn's own share was about 21 ms. That first figure is the cold start of Roslyn in the probe process, not what an editor user waits for: when a file opens, the editor already runs semantic highlighting, which fills the same project state. With `--open-document-first`, which reproduces that, the first completion took 0.21–0.26 s. A separate warm-up would have saved under 0.2 s at the cost of another background Roslyn pass per project, so none was added.
+
+Highlighting a large file when it is first opened took 2.9–3.2 s; a completion requested during that time waits for it. That is a candidate for later work.
+
+### Roslyn compilation: measured, change not kept
+
+Syntax trees, generator state and metadata references were already reused per project; the compilation itself was created anew for each request. A version that derived each compilation from the previous one by replacing only the edited trees (`ReplaceSyntaxTree`, falling back to a new compilation whenever references, options or the set of documents changed) was built and measured with new probe phases that edit the active document before every request:
+
+| After each edit (median of 8) | New compilation | Derived compilation |
+| --- | ---: | ---: |
+| Completion | 89 ms | 104 ms |
+| Of which Roslyn | 24 ms | 21 ms |
+| Diagnostics for the active document | 443 ms | 424 ms |
+| Peak working set of the probe | 867 MB | 944 MB |
+
+The differences are within the spread between samples of one phase (completion ranged 75–121 ms), while the retained compilations cost memory. Creating a compilation over reused trees and shared references is cheap; the time is in analyzers and in preparing the project context. The change was therefore not kept. The phases `completion_after_edit` and `diagnostics_active_after_edit`, and tests that compare reused project state with a fresh analysis after a reference, a document or a compilation option changes, remain.
+
+### Not built
+
+- **Persistent project-graph cache and per-project re-evaluation.** The reasons in the third pass stand, and on Windows the cold graph is 3.2 s in the background with the project list after 1.4 s. A cache on disk would have to be invalidated on every MSBuild input (project files, solution, `Directory.Build.*`, imports, SDK version), and per-project re-evaluation cannot know which project an added file belongs to without the project's globs. Neither is justified by these figures.
+- **A virtualized Explorer tree.** `WorkspaceOpeningProbe` on a folder of 5,000 files on one level did not finish filling the tree within 60 s, blocked the UI thread 295 times for over 100 ms (longest 375 ms) and reached a 2.06 GB working set. It needs the same treatment as the Test Explorer, a flat virtualized list of visible nodes, but that replaces the `TreeView` that the Explorer's keyboard handling, selection and recent layout work rely on. It is left as separate work; .NET workspaces rarely have thousands of entries on one level, since build output is excluded.
+
+### Limits
+
+- One Windows machine; one or two samples for the cold and workspace-wide phases.
+- The Test Explorer and Explorer measurements are headless; rendering is not timed.
+- The Performance panel reports what this process measured in this session, not a benchmark.

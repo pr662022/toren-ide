@@ -53,4 +53,6 @@ TOREN_PROBE_WORKSPACE=/absolute/path/Target.sln TOREN_PROBE_OUTPUT=/absolute/pat
   dotnet test tests/Toren.UnitTests -c Release --filter "FullyQualifiedName~WorkspaceOpeningProbe"
 ```
 
+How the Test Explorer copes with thousands of discovered tests is measured by `TestExplorerScalingProbe` in the same folder (`TOREN_PROBE_TESTS`, default `500,2000,5000`; `TOREN_PROBE_OUTPUT`).
+
 The JSON also records the path-string payload of the loaded graph. RSS is sampled every 100 ms for the probe process only, excluding child SDK processes; sample the process tree externally when that matters. Native UI timing, full compilation and build/run throughput require separate measurements. OS disk caches are not flushed. See docs/design/performance-review.md for the Orchard Core trials and their limits.
