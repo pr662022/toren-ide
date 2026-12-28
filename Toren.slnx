@@ -8,5 +8,6 @@
   <Project Path="src/Toren.Language/Toren.Language.csproj" />
   <Project Path="src/Toren.Platform/Toren.Platform.csproj" />
   <Project Path="src/Toren.Workspaces/Toren.Workspaces.csproj" />
+  <Project Path="tests/Toren.IntegrationTests/Toren.IntegrationTests.csproj" />
   <Project Path="tests/Toren.UnitTests/Toren.UnitTests.csproj" />
 </Solution>

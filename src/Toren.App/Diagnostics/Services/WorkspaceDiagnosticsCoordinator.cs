@@ -7,12 +7,27 @@ using Toren.Language.CSharp.Models;
 
 namespace Toren.App.Diagnostics.Services;
 
+/// <summary>
+/// Analyzes every project of a workspace. Projects are analyzed concurrently, up to a small
+/// limit because each one holds a full compilation in memory, the largest first so that the
+/// longest analysis does not start last. Each project's diagnostics can be reported as soon as
+/// it finishes; the returned snapshot combines them in project order, exactly as a sequential
+/// pass would.
+/// </summary>
 public sealed class WorkspaceDiagnosticsCoordinator(
     ICSharpSemanticContextProvider semanticContextProvider,
     ICSharpWorkspaceDiagnosticService workspaceDiagnosticService,
-    ICSharpSyntaxService syntaxService) : IWorkspaceDiagnosticsCoordinator
+    ICSharpSyntaxService syntaxService,
+    int? maxConcurrentProjects = null) : IWorkspaceDiagnosticsCoordinator
 {
     private static readonly StringComparer PathComparer = FileSystemPath.Comparer;
+
+    /// <summary>Half the processors, at most three: enough to overlap projects without multiplying peak memory.</summary>
+    public static int DefaultMaxConcurrentProjects { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 3);
+
+    private readonly int _maxConcurrentProjects = maxConcurrentProjects is { } limit
+        ? limit >= 1 ? limit : throw new ArgumentOutOfRangeException(nameof(maxConcurrentProjects))
+        : DefaultMaxConcurrentProjects;
 
     private readonly object _gate = new();
     private readonly ICSharpSemanticContextProvider _semanticContextProvider = semanticContextProvider
@@ -24,9 +39,16 @@ public sealed class WorkspaceDiagnosticsCoordinator(
     private CancellationTokenSource? _pendingAnalysis;
     private bool _disposed;
 
+    public Task<WorkspaceDiagnosticsSnapshot?> AnalyzeLatestAsync(
+        string workspacePath,
+        IReadOnlyList<CSharpSourceDocument> openDocuments,
+        CancellationToken cancellationToken = default) =>
+        AnalyzeLatestAsync(workspacePath, openDocuments, projectCompleted: null, cancellationToken);
+
     public async Task<WorkspaceDiagnosticsSnapshot?> AnalyzeLatestAsync(
         string workspacePath,
         IReadOnlyList<CSharpSourceDocument> openDocuments,
+        IProgress<IReadOnlyList<CSharpDocumentDiagnostics>>? projectCompleted,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspacePath);
@@ -54,18 +76,38 @@ public sealed class WorkspaceDiagnosticsCoordinator(
                 return null;
             }
 
-            var diagnostics = new List<CSharpDocumentDiagnostics>();
-            foreach (var projectContext in contexts.ProjectContexts)
-            {
-                analysisCancellation.Token.ThrowIfCancellationRequested();
-                var projectDiagnostics = await _workspaceDiagnosticService
-                    .AnalyzeDocumentsAsync(
-                        projectContext.SemanticContext,
-                        projectContext.DocumentPaths,
-                        analysisCancellation.Token)
-                    .ConfigureAwait(false);
-                diagnostics.AddRange(projectDiagnostics);
-            }
+            var projectContexts = contexts.ProjectContexts;
+            var projectResults = new IReadOnlyList<CSharpDocumentDiagnostics>[projectContexts.Count];
+            var largestFirst = Enumerable.Range(0, projectContexts.Count)
+                .OrderByDescending(index => projectContexts[index].DocumentPaths.Count)
+                .ThenBy(static index => index);
+            await Parallel.ForEachAsync(
+                largestFirst,
+                new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = _maxConcurrentProjects,
+                    CancellationToken = analysisCancellation.Token,
+                },
+                async (index, token) =>
+                {
+                    var projectContext = projectContexts[index];
+                    var projectDiagnostics = await _workspaceDiagnosticService
+                        .AnalyzeDocumentsAsync(
+                            projectContext.SemanticContext,
+                            projectContext.DocumentPaths,
+                            token)
+                        .ConfigureAwait(false);
+                    projectResults[index] = projectDiagnostics;
+                    if (projectCompleted is not null && IsLatest(analysisCancellation))
+                    {
+                        projectCompleted.Report(projectDiagnostics);
+                    }
+                })
+                .ConfigureAwait(false);
+
+            // Combined in project order, so a file shared by several projects resolves the same
+            // way as in a sequential pass however the analyses interleaved.
+            var diagnostics = projectResults.SelectMany(static result => result).ToList();
 
             foreach (var document in contexts.LooseDocuments)
             {
@@ -114,6 +156,15 @@ public sealed class WorkspaceDiagnosticsCoordinator(
             }
 
             analysisCancellation.Dispose();
+        }
+    }
+
+    private bool IsLatest(CancellationTokenSource analysisCancellation)
+    {
+        lock (_gate)
+        {
+            return ReferenceEquals(_pendingAnalysis, analysisCancellation)
+                && !analysisCancellation.IsCancellationRequested;
         }
     }
 

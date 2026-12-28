@@ -85,7 +85,7 @@ public sealed class ToolRoutingTests
             Assert.That(dialog!.FindControl<ContentControl>("DialogContent")!.Content, Is.SameAs(panel));
             Assert.That(dialog.Width, Is.EqualTo(first.Width));
             Assert.That(dialog.Height, Is.EqualTo(first.Height));
-            Assert.That(shell.FindControl<TabControl>("ToolTabs")!.Items.Count, Is.EqualTo(5));
+            Assert.That(shell.FindControl<TabControl>("ToolTabs")!.Items.Count, Is.EqualTo(6));
         }
         finally
         {

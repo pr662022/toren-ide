@@ -7,12 +7,48 @@ public interface IDebugSession : IAsyncDisposable
 {
     int ProcessId { get; }
 
+    /// <summary>
+    /// Features the adapter reported in its "initialize" response.
+    /// The default keeps simple test doubles compiling; real sessions override it.
+    /// </summary>
+    DebugCapabilities Capabilities => DebugCapabilities.None;
+
     Task<Result<DebugStopInfo>> WaitForStopAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every event the adapter reports from now on (stopped, continued, thread, output, ...).
+    /// Several callers can listen at the same time; each receives all events from the moment it subscribes.
+    /// The first listener also receives the events that arrived before it subscribed (the most recent
+    /// 1000), so it sees e.g. the first output of a launched program. Enumerate the result or cancel the
+    /// token, otherwise the subscription stays open until the session ends.
+    /// </summary>
+    IAsyncEnumerable<DebugSessionEvent> ReadEventsAsync(CancellationToken cancellationToken = default) =>
+        NoDebugSessionEvents.ReadAsync(cancellationToken);
+
+    /// <summary>
+    /// Enables exception breakpoints by filter id (see <see cref="DebugCapabilities.ExceptionFilters"/>);
+    /// an empty list disables them. Implementations without exception breakpoints ignore the call.
+    /// </summary>
+    Task<Result<bool>> SetExceptionBreakpointsAsync(
+        IReadOnlyList<string> filters,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Success(true));
+
+    /// <summary>Details of the exception a thread stopped on.</summary>
+    Task<Result<DebugExceptionInfo>> GetExceptionInfoAsync(
+        int threadId,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Failure<DebugExceptionInfo>(
+            OperationError.Create("debug.session.exception-info-unsupported", "This debugger cannot describe exceptions.")));
 
     Task<Result<IReadOnlyList<DebugBreakpoint>>> SetBreakpointsAsync(
         string sourcePath,
         IReadOnlyList<DebugSourceBreakpoint> breakpoints,
         CancellationToken cancellationToken = default);
+
+    /// <summary>All threads of the debuggee. Implementations without thread support return none.</summary>
+    Task<Result<IReadOnlyList<DebugThread>>> GetThreadsAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(Result.Success<IReadOnlyList<DebugThread>>([]));
 
     Task<Result<IReadOnlyList<DebugStackFrame>>> GetStackTraceAsync(
         int threadId,
@@ -25,6 +61,16 @@ public interface IDebugSession : IAsyncDisposable
     Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
         int variablesReference,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Children of a variable, optionally only one page of a large collection's elements.
+    /// Implementations without paging return all children.
+    /// </summary>
+    Task<Result<IReadOnlyList<DebugVariable>>> GetVariablesAsync(
+        int variablesReference,
+        DebugVariablePage? page,
+        CancellationToken cancellationToken = default) =>
+        GetVariablesAsync(variablesReference, cancellationToken);
 
     Task<Result<DebugEvaluationResult>> EvaluateAsync(
         string expression,

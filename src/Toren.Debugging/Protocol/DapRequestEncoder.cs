@@ -5,6 +5,13 @@ namespace Toren.Debugging.Protocol;
 
 public sealed class DapRequestEncoder(DapSequenceGenerator sequenceGenerator)
 {
+    // DAP optional fields must be omitted, not sent as null: netcoredbg rejects
+    // e.g. "condition": null with "type must be string, but is null".
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
     private readonly DapSequenceGenerator _sequenceGenerator = sequenceGenerator
         ?? throw new ArgumentNullException(nameof(sequenceGenerator));
 
@@ -13,7 +20,9 @@ public sealed class DapRequestEncoder(DapSequenceGenerator sequenceGenerator)
         ArgumentException.ThrowIfNullOrWhiteSpace(command);
 
         var sequence = _sequenceGenerator.Next();
-        var payload = JsonSerializer.Serialize(new RequestEnvelope(sequence, "request", command, arguments));
+        var payload = JsonSerializer.Serialize(
+            new RequestEnvelope(sequence, "request", command, arguments),
+            SerializerOptions);
         return new DapOutboundRequest(sequence, command, DapFrameCodec.Encode(payload));
     }
 

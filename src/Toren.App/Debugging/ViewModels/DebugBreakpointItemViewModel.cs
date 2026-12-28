@@ -5,7 +5,10 @@ public sealed record DebugBreakpointItemViewModel(
     int Line,
     string? Condition,
     bool IsVerified,
-    string? Message)
+    string? Message,
+    string? HitCondition = null)
 {
     public string FileName => Path.GetFileName(SourcePath);
+
+    public string? HitConditionText => HitCondition is null ? null : $"Hit count: {HitCondition}";
 }

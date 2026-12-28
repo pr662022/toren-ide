@@ -9,6 +9,9 @@ using Toren.DotNet.Execution.Models;
 using Toren.App.Diagnostics.Services;
 using Toren.App.Documents.Contracts;
 using Toren.App.Documents.Models;
+using Toren.App.Telemetry.Contracts;
+using Toren.App.Telemetry.Models;
+using Toren.App.Telemetry.Services;
 using Toren.App.ViewModels;
 using Toren.Core.Results;
 using Toren.DotNet.Environment.Contracts;
@@ -45,6 +48,22 @@ public sealed class ExplorerOpeningTests
                 sdkResolver.LastWorkingDirectory,
                 Is.EqualTo(Path.GetDirectoryName(Path.GetFullPath(workspacePath))));
         });
+    }
+
+    [Test]
+    public async Task OpeningAWorkspaceRecordsHowLongTheExplorerTookToBeReady()
+    {
+        var telemetry = new PerformanceTelemetry();
+        var viewModel = CreateViewModel(
+            new FakeWorkspaceTreeService(),
+            new FakeRecentWorkspaceStore([]),
+            new FakeDotNetSdkResolver(),
+            telemetry: telemetry);
+
+        await viewModel.OpenWorkspaceFileAsync(Path.Combine(Path.GetTempPath(), "ParcelBox.sln"));
+
+        var summary = telemetry.GetSummaries().Single(item => item.Name == PerformanceMetrics.WorkspaceOpen);
+        Assert.That(summary.Count, Is.EqualTo(1));
     }
 
     [Test]
@@ -95,7 +114,8 @@ public sealed class ExplorerOpeningTests
         IRecentWorkspaceStore recent,
         IDotNetSdkResolver sdkResolver,
         IDocumentSessionStore? documentSessionStore = null,
-        IWorkspaceDiagnosticsCoordinator? workspaceDiagnostics = null)
+        IWorkspaceDiagnosticsCoordinator? workspaceDiagnostics = null,
+        IPerformanceTelemetry? telemetry = null)
     {
         var syntaxService = new FakeCSharpSyntaxService();
         return new MainWindowViewModel(
@@ -107,7 +127,8 @@ public sealed class ExplorerOpeningTests
             documentSessionStore ?? new FakeDocumentSessionStore(new DocumentSessionState([], null)),
             new DocumentDiagnosticsCoordinator(syntaxService, TimeSpan.Zero),
             new DocumentHostViewModel(new FakeTextDocumentStore()),
-            workspaceDiagnostics);
+            workspaceDiagnostics,
+            performanceTelemetry: telemetry);
     }
 
     [AvaloniaTest]

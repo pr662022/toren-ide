@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using NUnit.Framework;
 using Toren.App.Debugging.Services;
 using Toren.Core.Results;
@@ -110,6 +111,107 @@ public sealed class DebugSessionCoordinatorTests
         });
     }
 
+    [Test]
+    public async Task StoppedAndContinuedEventsUpdateStateWithoutWaiting()
+    {
+        var session = new RecordingSession(2468);
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var stopped = new TaskCompletionSource<DebugStopInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.Stopped += (_, stop) => stopped.TrySetResult(stop);
+        await coordinator.AttachAsync(2468);
+
+        session.Events.Writer.TryWrite(new DebugStoppedEvent(7, "breakpoint", null, AllThreadsStopped: true, []));
+        var stop = await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(stop, Is.EqualTo(new DebugStopInfo(7, "breakpoint")));
+            Assert.That(coordinator.StoppedThreadId, Is.EqualTo(7));
+        });
+
+        session.Events.Writer.TryWrite(new DebugContinuedEvent(7, AllThreadsContinued: true));
+        await WaitUntilAsync(() => coordinator.StoppedThreadId is null);
+    }
+
+    [Test]
+    public async Task StopReportedWhileAStepIsInFlightIsNotLost()
+    {
+        // Race: a fast step can report the next stop before the step response is processed.
+        var session = new RecordingSession(2468);
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        await coordinator.AttachAsync(2468);
+        await coordinator.WaitForStopAsync();
+        session.WhileCommandIsInFlight = async () =>
+        {
+            session.Events.Writer.TryWrite(new DebugStoppedEvent(7, "step", null, AllThreadsStopped: true, []));
+            await WaitUntilAsync(() => coordinator.StoppedThreadId == 7);
+        };
+
+        var stepped = await coordinator.StepOverAsync(7);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(stepped.IsSuccess, Is.True);
+            Assert.That(coordinator.StoppedThreadId, Is.EqualTo(7), "The newer stop must survive the step response.");
+        });
+    }
+
+    [Test]
+    public async Task RejectedResumeKeepsTheDebuggeePaused()
+    {
+        var session = new RecordingSession(2468);
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        await coordinator.AttachAsync(2468);
+        await coordinator.WaitForStopAsync();
+        session.FailControlCommands = true;
+
+        var continued = await coordinator.ContinueAsync(7);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(continued.IsFailure, Is.True);
+            Assert.That(coordinator.StoppedThreadId, Is.EqualTo(7));
+        });
+    }
+
+    [Test]
+    public async Task OutputEventsAreForwardedExceptTelemetry()
+    {
+        var session = new RecordingSession(2468);
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        var received = new TaskCompletionSource<DebugOutputEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.OutputReceived += (_, output) => received.TrySetResult(output);
+        await coordinator.AttachAsync(2468);
+
+        session.Events.Writer.TryWrite(new DebugOutputEvent("telemetry", "ignored"));
+        session.Events.Writer.TryWrite(new DebugOutputEvent("console", "Loaded 'App.dll'"));
+        var output = await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.That(output, Is.EqualTo(new DebugOutputEvent("console", "Loaded 'App.dll'")));
+    }
+
+    [Test]
+    public async Task TerminatedEventEndsTheSession()
+    {
+        var session = new RecordingSession(2468);
+        await using var coordinator = new DebugSessionCoordinator(new StubSessionService(session));
+        await coordinator.AttachAsync(2468);
+
+        session.Events.Writer.TryWrite(new DebugTerminatedEvent());
+        await WaitUntilAsync(() => !coordinator.IsAttached);
+
+        Assert.That(session.DisposeCount, Is.EqualTo(1));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+    }
+
     private sealed class StubSessionService(IDebugSession session) : IDebugSessionService
     {
         public Task<Result<IDebugSession>> AttachAsync(
@@ -139,6 +241,17 @@ public sealed class DebugSessionCoordinatorTests
         public int DisposeCount { get; private set; }
 
         public List<string> ControlCommands { get; } = [];
+
+        /// <summary>Events the test pushes as if they came from the adapter.</summary>
+        public Channel<DebugSessionEvent> Events { get; } = Channel.CreateUnbounded<DebugSessionEvent>();
+
+        public bool FailControlCommands { get; set; }
+
+        /// <summary>Runs while a control command is "in flight", before its response is returned.</summary>
+        public Func<Task>? WhileCommandIsInFlight { get; set; }
+
+        public IAsyncEnumerable<DebugSessionEvent> ReadEventsAsync(CancellationToken cancellationToken = default) =>
+            Events.Reader.ReadAllAsync(cancellationToken);
 
         public Task<Result<DebugStopInfo>> WaitForStopAsync(CancellationToken cancellationToken = default)
         {
@@ -244,7 +357,7 @@ public sealed class DebugSessionCoordinatorTests
             return ValueTask.CompletedTask;
         }
 
-        private Task<Result<bool>> RecordAsync(
+        private async Task<Result<bool>> RecordAsync(
             string command,
             int threadId,
             CancellationToken cancellationToken)
@@ -252,7 +365,14 @@ public sealed class DebugSessionCoordinatorTests
             cancellationToken.ThrowIfCancellationRequested();
             LastThreadId = threadId;
             ControlCommands.Add(command);
-            return Task.FromResult(Result.Success(true));
+            if (WhileCommandIsInFlight is { } inFlight)
+            {
+                await inFlight();
+            }
+
+            return FailControlCommands
+                ? Result.Failure<bool>(OperationError.Create("debug.test.rejected", "Rejected by test."))
+                : Result.Success(true);
         }
     }
 }

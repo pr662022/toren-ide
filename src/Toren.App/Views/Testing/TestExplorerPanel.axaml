@@ -4,8 +4,7 @@
              xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:testvm="clr-namespace:Toren.App.Testing.ViewModels"
-             xmlns:testmodels="clr-namespace:Toren.App.Testing.Models"
-             xmlns:dotnettests="clr-namespace:Toren.DotNet.Testing.Models;assembly=Toren.DotNet">
+             xmlns:testmodels="clr-namespace:Toren.App.Testing.Models">
   <Grid RowDefinitions="Auto,Auto,*">
     <Border Classes="panel-header">
       <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="6" RowSpacing="6">
@@ -44,49 +43,43 @@
                      FontSize="11" TextWrapping="Wrap" />
         </StackPanel>
 
-        <ScrollViewer IsVisible="{Binding HasProjects}">
-          <ItemsControl ItemsSource="{Binding Projects}">
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="testmodels:WorkspaceTestProjectDiscovery">
-                <Border Classes="panel-card" Margin="10,6">
-                <StackPanel Spacing="6">
-                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                    <TextBlock Grid.Column="0" Text="{Binding DisplayName}"
-                               FontWeight="SemiBold" FontSize="11"
-                               TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
-                               ToolTip.Tip="{Binding ProjectPath}" />
-                    <Border Grid.Column="1" Classes="status-badge"><TextBlock Text="{Binding Tests.Count}" Foreground="{DynamicResource TorenAccentBrush}" FontSize="11" /></Border>
-                  </Grid>
-                  <TextBlock IsVisible="{Binding ErrorMessage}" Text="{Binding ErrorMessage}"
-                             Foreground="{DynamicResource TorenErrorBrush}"
-                             FontSize="11" TextWrapping="Wrap" />
-                  <ItemsControl ItemsSource="{Binding Tests}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="dotnettests:DotNetTestCase">
-                        <Grid Margin="6,4,0,6" RowDefinitions="Auto,Auto" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="6" RowSpacing="3">
-                          <TextBlock Grid.ColumnSpan="3" Text="{Binding DisplayName}"
-                                     FontSize="11" TextWrapping="Wrap" MaxLines="2"
-                                     TextTrimming="CharacterEllipsis"
-                                     ToolTip.Tip="{Binding FullyQualifiedName}" />
-                          <Button Grid.Row="1" Grid.Column="0"
-                                  IsEnabled="{ReflectionBinding $parent[UserControl].DataContext.CanRunAll}"
-                                  Content="Run" Classes="toolbar-button compact-action icon-run" Click="RunTest_OnClick"
-                                  Padding="6,1" FontSize="11" />
-                          <Button Grid.Row="1" Grid.Column="1"
-                                  IsEnabled="{ReflectionBinding $parent[UserControl].DataContext.CanDebug}"
-                                  Content="Debug" Classes="toolbar-button compact-action icon-debug" Click="DebugTest_OnClick"
-                                  ToolTip.Tip="Start the selected test and wait for debugger attach"
-                                  Padding="6,1" FontSize="11" />
-                        </Grid>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </StackPanel>
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </ScrollViewer>
+        <!-- One flat, virtualized list of project headings and tests: only the lines in view get controls. -->
+        <ListBox x:Name="TestRowsList" ItemsSource="{Binding Rows}" IsVisible="{Binding HasProjects}"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+          <ListBox.DataTemplates>
+            <DataTemplate x:DataType="testmodels:TestExplorerProjectRow">
+              <StackPanel Margin="4,8,4,2" Spacing="4">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                  <TextBlock Grid.Column="0" Text="{Binding DisplayName}"
+                             FontWeight="SemiBold" FontSize="11"
+                             TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="{Binding ProjectPath}" />
+                  <Border Grid.Column="1" Classes="status-badge"><TextBlock Text="{Binding TestCount}" Foreground="{DynamicResource TorenAccentBrush}" FontSize="11" /></Border>
+                </Grid>
+                <TextBlock IsVisible="{Binding HasError}" Text="{Binding ErrorMessage}"
+                           Foreground="{DynamicResource TorenErrorBrush}"
+                           FontSize="11" TextWrapping="Wrap" />
+              </StackPanel>
+            </DataTemplate>
+            <DataTemplate x:DataType="testmodels:TestExplorerTestRow">
+              <Grid Margin="12,2,0,4" RowDefinitions="Auto,Auto" ColumnDefinitions="Auto,Auto,*" ColumnSpacing="6" RowSpacing="3">
+                <TextBlock Grid.ColumnSpan="3" Text="{Binding Test.DisplayName}"
+                           FontSize="11" TextWrapping="Wrap" MaxLines="2"
+                           TextTrimming="CharacterEllipsis"
+                           ToolTip.Tip="{Binding Test.FullyQualifiedName}" />
+                <Button Grid.Row="1" Grid.Column="0"
+                        IsEnabled="{ReflectionBinding $parent[UserControl].DataContext.CanRunAll}"
+                        Content="Run" Classes="toolbar-button compact-action icon-run" Click="RunTest_OnClick"
+                        Padding="6,1" FontSize="11" />
+                <Button Grid.Row="1" Grid.Column="1"
+                        IsEnabled="{ReflectionBinding $parent[UserControl].DataContext.CanDebug}"
+                        Content="Debug" Classes="toolbar-button compact-action icon-debug" Click="DebugTest_OnClick"
+                        ToolTip.Tip="Start the selected test and wait for debugger attach"
+                        Padding="6,1" FontSize="11" />
+              </Grid>
+            </DataTemplate>
+          </ListBox.DataTemplates>
+        </ListBox>
       </Grid>
 
       <Border Grid.Row="1" MaxHeight="190" IsVisible="{Binding HasOutput}"

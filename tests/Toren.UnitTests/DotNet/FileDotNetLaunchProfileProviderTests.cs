@@ -108,6 +108,45 @@ public sealed class FileDotNetLaunchProfileProviderTests
         }
     }
 
+    [Test]
+    public async Task ReadsArgumentsAndWorkingDirectoryUsedForDebugging()
+    {
+        var directory = CreateTemporaryDirectory();
+        try
+        {
+            var projectPath = Path.Combine(directory, "App.csproj");
+            var propertiesDirectory = Path.Combine(directory, "Properties");
+            Directory.CreateDirectory(propertiesDirectory);
+            await File.WriteAllTextAsync(
+                Path.Combine(propertiesDirectory, "launchSettings.json"),
+                """
+                {
+                  "profiles": {
+                    "App": {
+                      "commandName": "Project",
+                      "commandLineArgs": "--mode \"fast run\"",
+                      "workingDirectory": "$(ProjectDir)data"
+                    }
+                  }
+                }
+                """);
+
+            var result = await new FileDotNetLaunchProfileProvider().GetProfilesAsync(projectPath);
+
+            Assert.That(result.IsSuccess, Is.True);
+            var profile = result.Value!.Single();
+            Assert.Multiple(() =>
+            {
+                Assert.That(profile.CommandLineArgs, Is.EqualTo("--mode \"fast run\""));
+                Assert.That(profile.WorkingDirectory, Is.EqualTo("$(ProjectDir)data"));
+            });
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private static string CreateTemporaryDirectory()
     {
         var directory = Path.Combine(Path.GetTempPath(), $"toren-launch-profile-{Guid.NewGuid():N}");

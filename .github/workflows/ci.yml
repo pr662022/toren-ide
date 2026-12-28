@@ -16,6 +16,7 @@ concurrency:
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
+  NETCOREDBG_VERSION: 3.2.0-1092
 
 jobs:
   build-and-test:
@@ -37,6 +38,42 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
+
+      # The debugger integration tests (tests/Toren.IntegrationTests) need a real netcoredbg.
+      # NETCOREDBG_VERSION is the release tag on github.com/Samsung/netcoredbg/releases.
+      - name: Install netcoredbg (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/netcoredbg.tar.gz" "https://github.com/Samsung/netcoredbg/releases/download/${NETCOREDBG_VERSION}/netcoredbg-linux-amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/netcoredbg.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/netcoredbg/netcoredbg" --version
+          echo "TOREN_NETCOREDBG_PATH=$RUNNER_TEMP/netcoredbg/netcoredbg" >> "$GITHUB_ENV"
+          echo "TOREN_REQUIRE_NETCOREDBG=true" >> "$GITHUB_ENV"
+
+      - name: Install netcoredbg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'netcoredbg.zip'
+          Invoke-WebRequest -Uri "https://github.com/Samsung/netcoredbg/releases/download/$env:NETCOREDBG_VERSION/netcoredbg-win64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $exe = Join-Path $env:RUNNER_TEMP 'netcoredbg\netcoredbg.exe'
+          & $exe --version
+          "TOREN_NETCOREDBG_PATH=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TOREN_REQUIRE_NETCOREDBG=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install netcoredbg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/netcoredbg.zip" "https://github.com/Samsung/netcoredbg/releases/download/${NETCOREDBG_VERSION}/netcoredbg-osx-arm64.zip"
+          unzip -q "$RUNNER_TEMP/netcoredbg.zip" -d "$RUNNER_TEMP/netcoredbg-dist"
+          exe="$(find "$RUNNER_TEMP/netcoredbg-dist" -type f -name netcoredbg | head -n 1)"
+          chmod +x "$exe"
+          "$exe" --version
+          echo "TOREN_NETCOREDBG_PATH=$exe" >> "$GITHUB_ENV"
+          echo "TOREN_REQUIRE_NETCOREDBG=true" >> "$GITHUB_ENV"
 
       - name: Restore
         run: dotnet restore Toren.slnx

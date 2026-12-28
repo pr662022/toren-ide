@@ -1,0 +1,11 @@
+{
+  "profiles": {
+    "Toren debug": {
+      "commandName": "Project",
+      "commandLineArgs": "--greeting \"Hello world\"",
+      "environmentVariables": {
+        "TOREN_PROFILE": "debug"
+      }
+    }
+  }
+}

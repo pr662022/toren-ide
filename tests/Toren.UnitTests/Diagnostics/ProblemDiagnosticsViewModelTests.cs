@@ -8,6 +8,9 @@ namespace Toren.UnitTests.Diagnostics;
 [TestFixture]
 public sealed class ProblemDiagnosticsViewModelTests
 {
+    private static readonly string[] MergedCodes = ["workspace.problem", "CS0003", "CS0002"];
+    private static readonly string[] CompletedCodes = ["CS0003"];
+
     [Test]
     public void WorkspaceProblemSurvivesLiveDocumentRefresh()
     {
@@ -42,6 +45,37 @@ public sealed class ProblemDiagnosticsViewModelTests
                 Is.False);
         });
     }
+
+    [Test]
+    public void MergedProjectResultsReplaceOnlyTheirFilesUntilThePassCompletes()
+    {
+        var finishedPath = Path.GetFullPath("Finished.cs");
+        var pendingPath = Path.GetFullPath("Pending.cs");
+        var problems = new ProblemsViewModel();
+        problems.ReplaceWorkspace(new WorkspaceDiagnosticsSnapshot(
+            [
+                new CSharpDocumentDiagnostics(finishedPath, [Error("CS0001")]),
+                new CSharpDocumentDiagnostics(pendingPath, [Error("CS0002")]),
+            ],
+            [new ProblemDiagnostic("workspace.problem", "Workspace problem.", ProblemSeverity.Error, "Project system")]));
+
+        // One project of the next pass finished: only its file changes.
+        problems.MergeWorkspaceFiles([new CSharpDocumentDiagnostics(finishedPath, [Error("CS0003")])]);
+
+        Assert.That(
+            problems.Items.Select(static item => item.Code),
+            Is.EquivalentTo(MergedCodes));
+
+        // The completed pass is authoritative: the pending file is now clean.
+        problems.ReplaceWorkspace(new WorkspaceDiagnosticsSnapshot(
+            [new CSharpDocumentDiagnostics(finishedPath, [Error("CS0003")])],
+            []));
+
+        Assert.That(problems.Items.Select(static item => item.Code), Is.EqualTo(CompletedCodes));
+    }
+
+    private static CSharpDiagnostic Error(string code) =>
+        new(code, "Message", CSharpDiagnosticSeverity.Error, 1, 1, 1, 2);
 
     [Test]
     public void ProjectProblemParticipatesInProjectScopeWithoutDocumentLocation()

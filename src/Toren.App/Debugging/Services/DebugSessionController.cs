@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AvaloniaEdit;
 using Toren.App.Debugging.ViewModels;
+using Toren.App.Execution.ViewModels;
 using Toren.App.Shell;
 using Toren.App.ViewModels;
 using Toren.App.Views.Debugging;
@@ -22,8 +24,11 @@ internal sealed class DebugSessionController
     private readonly Button _debugButton;
     private readonly SidebarController _sidebar;
     private readonly DebugPanel _panel;
-    private CancellationTokenSource? _monitorCancellation;
-    private bool _monitorRunning;
+    private readonly StartDebuggingService? _startDebugging;
+    private readonly WorkspaceExecutionViewModel? _execution;
+    private readonly Button? _startDebuggingButton;
+    private bool _starting;
+    private bool _wasAttached;
     private bool _detached;
 
     private DebugSessionController(
@@ -32,9 +37,13 @@ internal sealed class DebugSessionController
         DebugSessionCoordinator coordinator,
         DebugSessionViewModel viewModel,
         Action<string> setStatus,
-        Button debugButton)
+        Button debugButton,
+        StartDebuggingService? startDebugging,
+        WorkspaceExecutionViewModel? execution)
     {
         _window = window;
+        _startDebugging = startDebugging;
+        _execution = execution;
         _shell = shell;
         _coordinator = coordinator;
         _viewModel = viewModel;
@@ -56,8 +65,22 @@ internal sealed class DebugSessionController
         ToolTip.SetTip(_debugButton, "Debug");
         _debugButton.Click += DebugButton_OnClick;
         _coordinator.StateChanged += Coordinator_OnStateChanged;
+        _coordinator.Stopped += Coordinator_OnStopped;
+        _coordinator.OutputReceived += Coordinator_OnOutputReceived;
         _window.KeyDown += Window_OnKeyDown;
         _window.Closed += Window_OnClosed;
+
+        _startDebuggingButton = window.FindControl<Button>("DebugStartupProjectButton");
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.Click += StartDebuggingButton_OnClick;
+        }
+
+        if (_execution is not null)
+        {
+            _execution.PropertyChanged += Execution_OnPropertyChanged;
+        }
+
         SynchronizeSession();
     }
 
@@ -66,7 +89,9 @@ internal sealed class DebugSessionController
         MainWindowViewModel shell,
         DebugSessionCoordinator coordinator,
         DebugSessionViewModel viewModel,
-        Action<string> setStatus)
+        Action<string> setStatus,
+        StartDebuggingService? startDebugging = null,
+        WorkspaceExecutionViewModel? execution = null)
     {
         ArgumentNullException.ThrowIfNull(window);
         ArgumentNullException.ThrowIfNull(shell);
@@ -86,7 +111,9 @@ internal sealed class DebugSessionController
             coordinator,
             viewModel,
             setStatus,
-            debugButton);
+            debugButton,
+            startDebugging,
+            execution);
     }
 
     private void DebugButton_OnClick(object? sender, RoutedEventArgs eventArgs)
@@ -95,8 +122,93 @@ internal sealed class DebugSessionController
         _setStatus(_viewModel.StatusText);
     }
 
+    private async void StartDebuggingButton_OnClick(object? sender, RoutedEventArgs eventArgs)
+    {
+        await StartDebuggingAsync().ConfigureAwait(true);
+    }
+
+    private void Execution_OnPropertyChanged(object? sender, PropertyChangedEventArgs eventArgs)
+    {
+        if (eventArgs.PropertyName is nameof(WorkspaceExecutionViewModel.CanRun)
+            or nameof(WorkspaceExecutionViewModel.IsRunning))
+        {
+            UpdateStartDebuggingButton();
+        }
+    }
+
+    private void UpdateStartDebuggingButton()
+    {
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.IsEnabled = !_starting && _startDebugging?.CanStart == true;
+        }
+    }
+
+    private async Task StartDebuggingAsync()
+    {
+        if (_startDebugging is null || _starting)
+        {
+            return;
+        }
+
+        if (!_startDebugging.CanStart)
+        {
+            _setStatus(_coordinator.IsAttached
+                ? "A debug session is already running. Stop it first (Shift+F5)."
+                : "Choose a startup project to debug.");
+            return;
+        }
+
+        _starting = true;
+        UpdateStartDebuggingButton();
+        var project = _execution?.SelectedRunTarget?.DisplayName ?? "the startup project";
+        _setStatus($"Building {project} for debugging\u2026");
+        try
+        {
+            var started = await _startDebugging.StartAsync().ConfigureAwait(true);
+            if (started.IsFailure)
+            {
+                _setStatus(started.Error.Message);
+                return;
+            }
+
+            _sidebar.Show("DebugActivityButton");
+            _setStatus($"Debugging {project}. Program output appears in the Debug Console.");
+        }
+        finally
+        {
+            _starting = false;
+            UpdateStartDebuggingButton();
+        }
+    }
+
     private async void Window_OnKeyDown(object? sender, KeyEventArgs eventArgs)
     {
+        // Visual Studio keys: F5 starts debugging (or continues when paused), Shift+F5 stops it.
+        if (eventArgs.Key == Key.F5 && eventArgs.KeyModifiers == KeyModifiers.None && _startDebugging is not null)
+        {
+            eventArgs.Handled = true;
+            if (_viewModel.CanContinue)
+            {
+                await _viewModel.ContinueAsync().ConfigureAwait(true);
+                _setStatus(_viewModel.StatusText);
+            }
+            else if (!_coordinator.IsAttached)
+            {
+                await StartDebuggingAsync().ConfigureAwait(true);
+            }
+
+            return;
+        }
+
+        if (eventArgs.Key == Key.F5 && eventArgs.KeyModifiers == KeyModifiers.Shift && _coordinator.IsAttached)
+        {
+            eventArgs.Handled = true;
+            await _viewModel.StopAsync().ConfigureAwait(true);
+            _setStatus(_viewModel.StatusText);
+            return;
+        }
+
         if (eventArgs.Key != Key.F9 || eventArgs.KeyModifiers != KeyModifiers.None)
         {
             return;
@@ -125,6 +237,22 @@ internal sealed class DebugSessionController
         Dispatcher.UIThread.Post(SynchronizeSession);
     }
 
+    private void Coordinator_OnStopped(object? sender, DebugStopInfo stop)
+    {
+        Dispatcher.UIThread.Post(() => _ = ShowStopAsync(stop));
+    }
+
+    private void Coordinator_OnOutputReceived(object? sender, DebugOutputEvent output)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_detached)
+            {
+                _viewModel.AppendOutput(output);
+            }
+        });
+    }
+
     private void SynchronizeSession()
     {
         if (_detached)
@@ -133,78 +261,40 @@ internal sealed class DebugSessionController
         }
 
         _viewModel.RefreshSessionState();
+        UpdateStartDebuggingButton();
         if (!_coordinator.IsAttached)
         {
-            CancelMonitor();
+            _wasAttached = false;
             _viewModel.ResetSession();
             return;
         }
 
-        _ = _viewModel.ApplyAllBreakpointsAsync();
-        StartMonitor();
+        // Breakpoints and exception filters are sent once per new session,
+        // not on every stop/continue state change.
+        if (!_wasAttached)
+        {
+            _wasAttached = true;
+            _ = _viewModel.ApplyAllBreakpointsAsync();
+            _ = _viewModel.ApplyExceptionFiltersAsync();
+        }
     }
 
-    private void StartMonitor()
+    private async Task ShowStopAsync(DebugStopInfo stop)
     {
-        if (_monitorRunning || !_coordinator.IsAttached)
+        // The debuggee may have resumed again before this ran on the UI thread.
+        if (_detached || _coordinator.StoppedThreadId != stop.ThreadId)
         {
             return;
         }
 
-        CancelMonitor();
-        var cancellation = new CancellationTokenSource();
-        _monitorCancellation = cancellation;
-        _monitorRunning = true;
-        _ = MonitorStopsAsync(cancellation);
-    }
-
-    private async Task MonitorStopsAsync(CancellationTokenSource cancellation)
-    {
-        try
+        await _viewModel.RefreshStoppedStateAsync(stop.ThreadId, stop.Reason).ConfigureAwait(true);
+        if (_detached)
         {
-            while (!cancellation.IsCancellationRequested && _coordinator.IsAttached)
-            {
-                var stopped = await _viewModel
-                    .WaitForStopAndRefreshAsync(cancellation.Token)
-                    .ConfigureAwait(true);
-                if (stopped.IsFailure)
-                {
-                    if (!cancellation.IsCancellationRequested && _coordinator.IsAttached)
-                    {
-                        _setStatus(stopped.Error.Message);
-                    }
-
-                    break;
-                }
-
-                _sidebar.Show("DebugActivityButton");
-                _setStatus(_viewModel.StatusText);
-                while (!cancellation.IsCancellationRequested
-                       && _coordinator.IsAttached
-                       && _coordinator.StoppedThreadId.HasValue)
-                {
-                    await Task.Delay(50, cancellation.Token).ConfigureAwait(true);
-                }
-            }
+            return;
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            // A session state change or window close superseded this monitor.
-        }
-        finally
-        {
-            if (ReferenceEquals(_monitorCancellation, cancellation))
-            {
-                _monitorCancellation = null;
-            }
 
-            _monitorRunning = false;
-            cancellation.Dispose();
-            if (!_detached && _coordinator.IsAttached && !_coordinator.StoppedThreadId.HasValue)
-            {
-                StartMonitor();
-            }
-        }
+        _sidebar.Show("DebugActivityButton");
+        _setStatus(_viewModel.StatusText);
     }
 
     private async Task NavigateFrameAsync(DebugStackFrame frame)
@@ -229,11 +319,21 @@ internal sealed class DebugSessionController
         }
 
         var location = _editor.Document.GetLocation(_editor.CaretOffset);
-        var condition = _viewModel.BreakpointCondition;
-        await _viewModel
-            .AddBreakpointAsync(activeDocument.Path, location.Line, condition)
+        var added = await _viewModel
+            .AddBreakpointAsync(
+                activeDocument.Path,
+                location.Line,
+                _viewModel.BreakpointCondition,
+                _viewModel.BreakpointHitCondition)
             .ConfigureAwait(true);
+        if (!added)
+        {
+            _setStatus(_viewModel.StatusText);
+            return;
+        }
+
         _viewModel.BreakpointCondition = string.Empty;
+        _viewModel.BreakpointHitCondition = string.Empty;
         _setStatus($"Breakpoint set at {activeDocument.Title}:{location.Line}.");
     }
 
@@ -279,12 +379,6 @@ internal sealed class DebugSessionController
         _setStatus($"Opened {opened.Value.Title}:{targetLine}");
     }
 
-    private void CancelMonitor()
-    {
-        _monitorCancellation?.Cancel();
-        _monitorCancellation = null;
-    }
-
     private void Window_OnClosed(object? sender, EventArgs eventArgs)
     {
         Detach();
@@ -298,9 +392,19 @@ internal sealed class DebugSessionController
         }
 
         _detached = true;
-        CancelMonitor();
         _debugButton.Click -= DebugButton_OnClick;
         _coordinator.StateChanged -= Coordinator_OnStateChanged;
+        _coordinator.Stopped -= Coordinator_OnStopped;
+        _coordinator.OutputReceived -= Coordinator_OnOutputReceived;
+        if (_startDebuggingButton is not null)
+        {
+            _startDebuggingButton.Click -= StartDebuggingButton_OnClick;
+        }
+
+        if (_execution is not null)
+        {
+            _execution.PropertyChanged -= Execution_OnPropertyChanged;
+        }
         _window.KeyDown -= Window_OnKeyDown;
         _window.Closed -= Window_OnClosed;
         _panel.NavigateFrameAsync = null;

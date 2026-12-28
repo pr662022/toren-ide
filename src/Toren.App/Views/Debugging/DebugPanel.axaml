@@ -5,14 +5,33 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:debugvm="clr-namespace:Toren.App.Debugging.ViewModels"
              xmlns:debugmodels="clr-namespace:Toren.Debugging.Models;assembly=Toren.Debugging">
+  <UserControl.Styles>
+    <Style Selector="TreeView.debug-tree">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="TreeView.debug-tree TreeViewItem">
+      <Setter Property="IsExpanded" Value="{ReflectionBinding IsExpanded, Mode=TwoWay}" />
+      <Setter Property="MinHeight" Value="24" />
+    </Style>
+  </UserControl.Styles>
   <Grid RowDefinitions="Auto,Auto,Auto,Auto,*">
     <Border Classes="panel-header">
-      <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="6" ColumnSpacing="6">
+      <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" RowSpacing="6" ColumnSpacing="6">
         <StackPanel Orientation="Horizontal" Spacing="8"><Path Classes="shell-icon" Width="16" Height="16" Fill="{DynamicResource TorenAccentBrush}" VerticalAlignment="Center" Data="{StaticResource TorenIconDebug}" /><TextBlock Classes="panel-heading" Text="Debug" /></StackPanel>
         <Border Grid.Column="1" Classes="status-badge">
           <Grid><TextBlock Text="Attached" FontSize="10" IsVisible="{Binding IsAttached}" Foreground="{DynamicResource TorenSuccessBrush}" /><TextBlock Text="Offline" FontSize="10" Classes="muted" IsVisible="{Binding !IsAttached}" /></Grid>
         </Border>
         <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Classes="muted" Text="{Binding StatusText}" FontSize="11" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding StatusText}" />
+        <Border Grid.Row="2" Grid.ColumnSpan="2" IsVisible="{Binding HasException}" Padding="8,6" CornerRadius="4"
+                BorderBrush="{DynamicResource TorenErrorBrush}" BorderThickness="1"
+                AutomationProperties.Name="Exception details">
+          <StackPanel Spacing="2">
+            <TextBlock Text="{Binding ExceptionTypeText}" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TorenErrorBrush}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding ExceptionMessageText}" ToolTip.Tip="{Binding ExceptionMessageText}"
+                       FontSize="11" TextWrapping="Wrap" MaxLines="4" TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+        </Border>
       </Grid>
     </Border>
     <Border Grid.Row="1" Classes="panel-card" Margin="10,8,10,4">
@@ -40,6 +59,7 @@
               SelectedIndex="{Binding #DebugViews.SelectedIndex, Mode=TwoWay}"
               AutomationProperties.Name="Debug view">
       <ComboBoxItem Content="Call Stack" />
+      <ComboBoxItem Content="Threads" />
       <ComboBoxItem Content="Locals" />
       <ComboBoxItem Content="Watch" />
       <ComboBoxItem Content="Breakpoints" />
@@ -71,24 +91,50 @@
         </Grid>
       </TabItem>
 
+      <TabItem Header="Threads">
+        <Grid RowDefinitions="Auto,*">
+          <TextBlock Grid.Row="0" Margin="10,8,10,4" Classes="muted" FontSize="11"
+                     Text="All threads are paused. Select one to see its call stack; Step and Continue act on it."
+                     TextWrapping="Wrap" />
+          <ListBox Grid.Row="1" ItemsSource="{Binding Threads}"
+                   SelectionChanged="Threads_OnSelectionChanged"
+                   AutomationProperties.Name="Threads">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="debugvm:DebugThreadItemViewModel">
+                <Grid Margin="8,3" ColumnDefinitions="Auto,*" ColumnSpacing="6">
+                  <TextBlock Grid.Column="0" Text="&#x25B6;" FontSize="10" VerticalAlignment="Center"
+                             Foreground="{DynamicResource TorenAccentBrush}" IsVisible="{Binding IsCurrent}" />
+                  <StackPanel Grid.Column="1" Spacing="1">
+                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Classes="muted" Text="{Binding Description}" FontSize="11" />
+                  </StackPanel>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Grid>
+      </TabItem>
+
       <TabItem Header="Locals">
-        <ListBox ItemsSource="{Binding Locals}">
-          <ListBox.ItemTemplate>
-            <DataTemplate x:DataType="debugvm:DebugLocalItemViewModel">
-              <Grid Margin="8,3" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8">
-                <TextBlock Grid.Column="0" Classes="muted" Text="{Binding ScopeName}"
-                           FontSize="11" TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding Name}" FontSize="11"
-                           TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Text="{Binding Value}" ToolTip.Tip="{Binding Value}" FontSize="11"
-                           FontFamily="Cascadia Code, Menlo, Consolas, monospace"
-                           TextTrimming="CharacterEllipsis" />
-                <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Type}" ToolTip.Tip="{Binding Type}" MaxWidth="90" FontSize="11"
-                           TextTrimming="CharacterEllipsis" />
+        <TreeView Classes="debug-tree" ItemsSource="{Binding Locals}" AutomationProperties.Name="Locals">
+          <TreeView.ItemTemplate>
+            <TreeDataTemplate x:DataType="debugvm:DebugVariableNodeViewModel" ItemsSource="{Binding Children}">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,2">
+                <StackPanel Grid.Column="0" Spacing="1" IsVisible="{Binding IsVariable}">
+                  <TextBlock Text="{Binding Name}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Value}" ToolTip.Tip="{Binding Value}" FontSize="11"
+                             FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <TextBlock Grid.Column="0" Classes="muted" Text="{Binding Name}" FontSize="11"
+                           IsVisible="{Binding IsMessage}" TextTrimming="CharacterEllipsis" />
+                <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Type}" ToolTip.Tip="{Binding Type}"
+                           MaxWidth="90" FontSize="11" TextTrimming="CharacterEllipsis" />
               </Grid>
-            </DataTemplate>
-          </ListBox.ItemTemplate>
-        </ListBox>
+            </TreeDataTemplate>
+          </TreeView.ItemTemplate>
+        </TreeView>
       </TabItem>
 
       <TabItem Header="Watch">
@@ -100,10 +146,12 @@
             <Button Grid.Column="1" Classes="toolbar-button compact-action icon-add icon-only" Content="Add" ToolTip.Tip="Add watch expression"
                     Click="AddWatch_OnClick" AutomationProperties.Name="Add watch expression" />
           </Grid>
-          <ListBox Grid.Row="1" ItemsSource="{Binding Watches}">
-            <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="debugvm:DebugWatchItemViewModel">
-                <Grid Margin="8,3" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8">
+          <TreeView Grid.Row="1" Classes="debug-tree" ItemsSource="{Binding Watches}"
+                    AutomationProperties.Name="Watch expressions">
+            <TreeView.DataTemplates>
+              <TreeDataTemplate DataType="{x:Type debugvm:DebugWatchItemViewModel}" x:DataType="debugvm:DebugWatchItemViewModel"
+                                ItemsSource="{Binding Children}">
+                <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8" Margin="0,2">
                   <TextBlock Grid.Column="0" Text="{Binding Expression}" ToolTip.Tip="{Binding Expression}" FontSize="11"
                              TextTrimming="CharacterEllipsis" />
                   <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Spacing="1">
@@ -118,22 +166,51 @@
                   <Button Grid.Column="1" Classes="toolbar-button compact-action icon-delete icon-only" Content="Remove" ToolTip.Tip="Remove" AutomationProperties.Name="Remove"
                           Click="RemoveWatch_OnClick" Padding="6,1" FontSize="11" />
                 </Grid>
-              </DataTemplate>
-            </ListBox.ItemTemplate>
-          </ListBox>
+              </TreeDataTemplate>
+              <TreeDataTemplate DataType="{x:Type debugvm:DebugVariableNodeViewModel}" x:DataType="debugvm:DebugVariableNodeViewModel"
+                                ItemsSource="{Binding Children}">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,2">
+                  <StackPanel Grid.Column="0" Spacing="1" IsVisible="{Binding IsVariable}">
+                    <TextBlock Text="{Binding Name}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding Value}" ToolTip.Tip="{Binding Value}" FontSize="11"
+                               FontFamily="Cascadia Code, Menlo, Consolas, monospace"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <TextBlock Grid.Column="0" Classes="muted" Text="{Binding Name}" FontSize="11"
+                             IsVisible="{Binding IsMessage}" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Grid.Column="1" Classes="muted" Text="{Binding Type}" ToolTip.Tip="{Binding Type}"
+                             MaxWidth="90" FontSize="11" TextTrimming="CharacterEllipsis" />
+                </Grid>
+              </TreeDataTemplate>
+            </TreeView.DataTemplates>
+          </TreeView>
         </Grid>
       </TabItem>
 
       <TabItem Header="Breakpoints">
-        <Grid RowDefinitions="Auto,*">
-          <Grid Grid.Row="0" Margin="10,8" RowDefinitions="Auto,Auto" RowSpacing="6">
+        <Grid RowDefinitions="Auto,Auto,*">
+          <Grid Grid.Row="0" Margin="10,8" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
             <TextBox Grid.Column="0" PlaceholderText="Optional condition"
                      Text="{Binding BreakpointCondition, Mode=TwoWay}"
                      AutomationProperties.Name="Breakpoint condition" />
-            <Button Grid.Row="1" Classes="primary-action compact-action icon-add" Content="Add at Caret"
+            <TextBox Grid.Row="1" PlaceholderText="Optional hit count: 5, &gt;= 5 or % 5"
+                     Text="{Binding BreakpointHitCondition, Mode=TwoWay}"
+                     ToolTip.Tip="5 = stop on the 5th hit, &gt;= 5 = from the 5th hit on, % 5 = every 5th hit"
+                     AutomationProperties.Name="Breakpoint hit count" />
+            <Button Grid.Row="2" Classes="primary-action compact-action icon-add" Content="Add at Caret"
                     Click="AddBreakpoint_OnClick" AutomationProperties.Name="Add breakpoint at caret" />
           </Grid>
-          <ListBox Grid.Row="1" ItemsSource="{Binding Breakpoints}">
+          <StackPanel Grid.Row="1" Margin="10,0,10,6" Spacing="2" IsVisible="{Binding HasExceptionFilters}">
+            <TextBlock Classes="field-label" Text="Break on exceptions" />
+            <ItemsControl ItemsSource="{Binding ExceptionFilters}" AutomationProperties.Name="Exception breakpoints">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="debugvm:DebugExceptionFilterItemViewModel">
+                  <CheckBox Content="{Binding Label}" IsChecked="{Binding IsEnabled, Mode=TwoWay}" FontSize="11" />
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+          <ListBox Grid.Row="2" ItemsSource="{Binding Breakpoints}">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="debugvm:DebugBreakpointItemViewModel">
                 <Grid Margin="8,3" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" ColumnSpacing="8">
@@ -142,6 +219,8 @@
                   <TextBlock Grid.Row="1" Classes="muted" Text="{Binding Line}" FontSize="11" />
                   <StackPanel Grid.Row="2" Grid.ColumnSpan="2" Spacing="1">
                     <TextBlock Text="{Binding Condition}" FontSize="11"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding HitConditionText}" FontSize="11"
                                TextTrimming="CharacterEllipsis" />
                     <TextBlock Classes="muted" Text="{Binding Message}" FontSize="11"
                                TextTrimming="CharacterEllipsis" />

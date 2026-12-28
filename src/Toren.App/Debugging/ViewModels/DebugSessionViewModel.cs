@@ -17,6 +17,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         new(PathComparer);
     private int _lastThreadId;
 
+    // Incremented whenever the paused state is cleared or refreshed. A refresh that finds the
+    // number changed after an await was overtaken by a newer stop or a resume, and gives up.
+    private int _refreshGeneration;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanEvaluate))]
     private DebugStackFrame? _selectedFrame;
@@ -32,6 +36,30 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     [ObservableProperty]
     private string _breakpointCondition = string.Empty;
+
+    [ObservableProperty]
+    private string _breakpointHitCondition = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasException))]
+    [NotifyPropertyChangedFor(nameof(ExceptionTypeText))]
+    [NotifyPropertyChangedFor(nameof(ExceptionMessageText))]
+    private DebugExceptionInfo? _currentException;
+
+    // The user's exception filter choices, kept across debug sessions.
+    private readonly Dictionary<string, bool> _exceptionFilterChoices = new(StringComparer.Ordinal);
+
+    public ObservableCollection<DebugThreadItemViewModel> Threads { get; } = new();
+
+    public ObservableCollection<DebugExceptionFilterItemViewModel> ExceptionFilters { get; } = new();
+
+    public bool HasExceptionFilters => ExceptionFilters.Count > 0;
+
+    public bool HasException => CurrentException is not null;
+
+    public string? ExceptionTypeText => CurrentException is null ? null : $"Exception: {CurrentException.DisplayType}";
+
+    public string? ExceptionMessageText => CurrentException?.DisplayMessage;
 
     public ObservableCollection<DebugStackFrame> StackFrames { get; } = new();
 
@@ -60,6 +88,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     public bool CanRunToCursor => CanContinue;
 
     public bool CanEvaluate => IsStopped && SelectedFrame is not null;
+
+    public bool HasThreads => Threads.Count > 0;
 
     public bool HasStackFrames => StackFrames.Count > 0;
 
@@ -97,27 +127,205 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         _lastThreadId = stopped.Value!.ThreadId;
-        await RefreshStoppedStateAsync(stopped.Value.ThreadId, cancellationToken).ConfigureAwait(true);
+        await RefreshStoppedStateAsync(stopped.Value.ThreadId, stopped.Value.Reason, cancellationToken)
+            .ConfigureAwait(true);
         return stopped;
     }
 
+    /// <param name="reason">Why the debuggee stopped; "exception" also loads the exception details.</param>
     public async Task RefreshStoppedStateAsync(
         int threadId,
+        string? reason = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(threadId);
         _lastThreadId = threadId;
+        CurrentException = null;
+        Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
+        var generation = ++_refreshGeneration;
 
+        // All threads are paused together (netcoredbg reports allThreadsStopped), so list them all.
+        var threads = await _coordinator.GetThreadsAsync(cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
+        if (threads.IsSuccess)
+        {
+            foreach (var thread in threads.Value!)
+            {
+                Threads.Add(new DebugThreadItemViewModel(thread, thread.Id == threadId)
+                {
+                    IsCurrent = thread.Id == threadId,
+                });
+            }
+        }
+
+        if (!await LoadStackAsync(threadId, generation, cancellationToken).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        StatusText = StackFrames.Count > 0
+            ? $"Paused: {StackFrames[0].Name}"
+            : $"Paused on thread {threadId}.";
+
+        if (string.Equals(reason, "exception", StringComparison.Ordinal)
+            && _coordinator.Capabilities.SupportsExceptionInfoRequest)
+        {
+            var exception = await _coordinator.GetExceptionInfoAsync(threadId, cancellationToken).ConfigureAwait(true);
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
+
+            if (exception.IsSuccess)
+            {
+                CurrentException = exception.Value;
+                StatusText = $"Paused on exception: {exception.Value!.DisplayType}";
+            }
+        }
+
+        NotifyCollectionProperties();
+        NotifyStateProperties();
+    }
+
+    /// <summary>
+    /// Rebuilds the "break on exceptions" choices from what the attached adapter offers, keeps the
+    /// user's earlier choices (or the adapter's defaults) and sends them to the adapter.
+    /// </summary>
+    public async Task ApplyExceptionFiltersAsync(CancellationToken cancellationToken = default)
+    {
+        ExceptionFilters.Clear();
+        foreach (var filter in _coordinator.Capabilities.ExceptionFilters)
+        {
+            var isEnabled = _exceptionFilterChoices.TryGetValue(filter.Filter, out var chosen)
+                ? chosen
+                : filter.IsDefault;
+            DebugExceptionFilterItemViewModel? item = null;
+            item = new DebugExceptionFilterItemViewModel(
+                filter.Filter,
+                DescribeExceptionFilter(filter),
+                isEnabled,
+                () =>
+                {
+                    _exceptionFilterChoices[item!.Filter] = item.IsEnabled;
+                    return SendExceptionFiltersAsync(CancellationToken.None);
+                });
+            ExceptionFilters.Add(item);
+        }
+
+        OnPropertyChanged(nameof(HasExceptionFilters));
+        if (ExceptionFilters.Count > 0)
+        {
+            await SendExceptionFiltersAsync(cancellationToken).ConfigureAwait(true);
+        }
+    }
+
+    /// <summary>
+    /// Breakpoints and the user's exception filter choices, to apply before a launched program runs.
+    /// </summary>
+    public DebugSessionConfiguration CreateInitialConfiguration()
+    {
+        var breakpoints = _breakpointsBySource
+            .Select(static entry => new DebugSourceBreakpoints(
+                entry.Key,
+                entry.Value
+                    .Select(static definition => new DebugSourceBreakpoint(
+                        definition.Line,
+                        definition.Condition,
+                        definition.HitCondition))
+                    .ToArray()))
+            .ToArray();
+        var exceptionFilters = _exceptionFilterChoices
+            .Where(static choice => choice.Value)
+            .Select(static choice => choice.Key)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        return new DebugSessionConfiguration(breakpoints, exceptionFilters);
+    }
+
+    private async Task SendExceptionFiltersAsync(CancellationToken cancellationToken)
+    {
+        if (!IsAttached)
+        {
+            return;
+        }
+
+        var enabled = ExceptionFilters
+            .Where(static item => item.IsEnabled)
+            .Select(static item => item.Filter)
+            .ToArray();
+        var result = await _coordinator.SetExceptionBreakpointsAsync(enabled, cancellationToken).ConfigureAwait(true);
+        if (result.IsFailure)
+        {
+            StatusText = result.Error.Message;
+        }
+    }
+
+    private static string DescribeExceptionFilter(DebugExceptionFilter filter) => filter.Filter switch
+    {
+        // netcoredbg labels its filters with their ids; give the two it offers readable names.
+        "all" when filter.Label == filter.Filter => "All exceptions, when thrown",
+        "user-unhandled" when filter.Label == filter.Filter => "Exceptions not handled by user code",
+        _ => filter.Label,
+    };
+
+    /// <summary>
+    /// Shows another paused thread: its call stack, locals and watches. Step and Continue then act on it.
+    /// </summary>
+    public async Task SelectThreadAsync(
+        DebugThreadItemViewModel thread,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(thread);
+        if (!IsStopped || thread.Id == _lastThreadId)
+        {
+            return;
+        }
+
+        _lastThreadId = thread.Id;
+        foreach (var item in Threads)
+        {
+            item.IsCurrent = item.Id == thread.Id;
+        }
+
+        StackFrames.Clear();
+        Locals.Clear();
+        SelectedFrame = null;
+        var generation = ++_refreshGeneration;
+        if (!await LoadStackAsync(thread.Id, generation, cancellationToken).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        StatusText = StackFrames.Count > 0
+            ? $"Thread {thread.Name}: {StackFrames[0].Name}"
+            : $"Thread {thread.Name} has no stack frames to show.";
+        NotifyCollectionProperties();
+        NotifyStateProperties();
+    }
+
+    /// <summary>Loads the call stack of a thread, selects its top frame and refreshes watches.</summary>
+    /// <returns>False when a newer refresh took over or the stack could not be read.</returns>
+    private async Task<bool> LoadStackAsync(int threadId, int generation, CancellationToken cancellationToken)
+    {
         var stack = await _coordinator.GetStackTraceAsync(threadId, cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return false;
+        }
+
         if (stack.IsFailure)
         {
             StatusText = stack.Error.Message;
             NotifyCollectionProperties();
             NotifyStateProperties();
-            return;
+            return false;
         }
 
         foreach (var frame in stack.Value!)
@@ -131,11 +339,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         await RefreshWatchesAsync(cancellationToken).ConfigureAwait(true);
-        StatusText = StackFrames.Count > 0
-            ? $"Paused: {StackFrames[0].Name}"
-            : $"Paused on thread {threadId}.";
-        NotifyCollectionProperties();
-        NotifyStateProperties();
+        return generation == _refreshGeneration;
     }
 
     public async Task SelectFrameAsync(
@@ -145,8 +349,14 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         ArgumentNullException.ThrowIfNull(frame);
         SelectedFrame = frame;
         Locals.Clear();
+        var generation = _refreshGeneration;
 
         var scopes = await _coordinator.GetScopesAsync(frame.Id, cancellationToken).ConfigureAwait(true);
+        if (generation != _refreshGeneration)
+        {
+            return;
+        }
+
         if (scopes.IsFailure)
         {
             StatusText = scopes.Error.Message;
@@ -164,6 +374,11 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             var variables = await _coordinator
                 .GetVariablesAsync(scope.VariablesReference, cancellationToken)
                 .ConfigureAwait(true);
+            if (generation != _refreshGeneration)
+            {
+                return;
+            }
+
             if (variables.IsFailure)
             {
                 StatusText = variables.Error.Message;
@@ -177,7 +392,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     variable.Name,
                     variable.Value,
                     variable.Type,
-                    variable.VariablesReference));
+                    variable.VariablesReference,
+                    LoadVariablesAsync,
+                    variable.IndexedVariables,
+                    variable.NamedVariables));
             }
         }
 
@@ -243,20 +461,45 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         OnPropertyChanged(nameof(HasConsoleLines));
     }
 
+    /// <summary>Shows text reported by the debug adapter (debugger messages, or program output when launched).</summary>
+    public void AppendOutput(DebugOutputEvent output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        var text = output.Output.TrimEnd('\r', '\n');
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        ConsoleLines.Add(new DebugConsoleLineViewModel(
+            text,
+            IsError: string.Equals(output.Category, "stderr", StringComparison.Ordinal)));
+        OnPropertyChanged(nameof(HasConsoleLines));
+    }
+
     public void ClearConsole()
     {
         ConsoleLines.Clear();
         OnPropertyChanged(nameof(HasConsoleLines));
     }
 
-    public async Task AddBreakpointAsync(
+    /// <returns>False when the hit condition is invalid; <see cref="StatusText"/> then explains why.</returns>
+    public async Task<bool> AddBreakpointAsync(
         string sourcePath,
         int line,
         string? condition = null,
+        string? hitCondition = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(line);
+        var normalizedHitCondition = NormalizeCondition(hitCondition);
+        if (normalizedHitCondition is not null && !DebugHitCondition.TryParse(normalizedHitCondition, out _))
+        {
+            StatusText = $"'{normalizedHitCondition}' is not a valid hit count. Use for example 5, >= 5 or % 5.";
+            return false;
+        }
+
         var fullPath = Path.GetFullPath(sourcePath);
         if (!_breakpointsBySource.TryGetValue(fullPath, out var definitions))
         {
@@ -265,9 +508,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         }
 
         definitions.RemoveAll(item => item.Line == line);
-        definitions.Add(new BreakpointDefinition(line, NormalizeCondition(condition)));
+        definitions.Add(new BreakpointDefinition(line, NormalizeCondition(condition), normalizedHitCondition));
         definitions.Sort(static (left, right) => left.Line.CompareTo(right.Line));
         await ApplySourceBreakpointsAsync(fullPath, cancellationToken).ConfigureAwait(true);
+        return true;
     }
 
     public async Task RemoveBreakpointAsync(
@@ -375,6 +619,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
     public void ResetSession()
     {
         ClearPausedState();
+        ExceptionFilters.Clear();
+        OnPropertyChanged(nameof(HasExceptionFilters));
         _lastThreadId = 0;
         StatusText = "No debug session.";
         foreach (var watch in Watches)
@@ -382,6 +628,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(0, null, null);
         }
 
         NotifyStateProperties();
@@ -403,15 +650,23 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private async Task ResumeAsync(Task<Result<bool>> operation, string statusText)
     {
+        // Clear before awaiting: the next stop may be shown while the command is still completing,
+        // and clearing afterwards would wipe that fresh stack.
+        ClearPausedState();
+        StatusText = statusText;
+        NotifyStateProperties();
+        NotifyCollectionProperties();
+
         var result = await operation.ConfigureAwait(true);
-        if (result.IsSuccess)
-        {
-            ClearPausedState();
-            StatusText = statusText;
-        }
-        else
+        if (result.IsFailure)
         {
             StatusText = result.Error.Message;
+            if (_coordinator.StoppedThreadId is { } threadId)
+            {
+                // The command was rejected, so the debuggee is still paused: show it again.
+                await RefreshStoppedStateAsync(threadId).ConfigureAwait(true);
+                StatusText = result.Error.Message;
+            }
         }
 
         NotifyStateProperties();
@@ -436,6 +691,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(0, null, null);
             return;
         }
 
@@ -449,12 +705,18 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
             watch.Value = result.Value!.Value;
             watch.Type = result.Value.Type;
             watch.ErrorMessage = null;
+            watch.SetChildrenSource(
+                result.Value.VariablesReference,
+                result.Value.IndexedVariables,
+                LoadVariablesAsync,
+                namedVariables: result.Value.NamedVariables);
         }
         else
         {
             watch.Value = string.Empty;
             watch.Type = null;
             watch.ErrorMessage = result.Error.Message;
+            watch.SetChildrenSource(0, null, null);
         }
     }
 
@@ -465,7 +727,10 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         _breakpointsBySource.TryGetValue(sourcePath, out var definitions);
         definitions ??= [];
         var requested = definitions
-            .Select(static definition => new DebugSourceBreakpoint(definition.Line, definition.Condition))
+            .Select(static definition => new DebugSourceBreakpoint(
+                definition.Line,
+                definition.Condition,
+                definition.HitCondition))
             .ToArray();
 
         RemoveDisplayedBreakpoints(sourcePath);
@@ -478,7 +743,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     definition.Line,
                     definition.Condition,
                     IsVerified: false,
-                    Message: "Pending debug session."));
+                    Message: "Pending debug session.",
+                    HitCondition: definition.HitCondition));
             }
 
             OnPropertyChanged(nameof(HasBreakpoints));
@@ -498,7 +764,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                     definition.Line,
                     definition.Condition,
                     IsVerified: false,
-                    result.Error.Message));
+                    result.Error.Message,
+                    definition.HitCondition));
             }
 
             OnPropertyChanged(nameof(HasBreakpoints));
@@ -514,7 +781,8 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
                 resolved?.Line > 0 ? resolved.Line : definition.Line,
                 definition.Condition,
                 resolved?.Verified ?? false,
-                resolved?.Message));
+                resolved?.Message,
+                definition.HitCondition));
         }
 
         OnPropertyChanged(nameof(HasBreakpoints));
@@ -533,10 +801,25 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private void ClearPausedState()
     {
+        _refreshGeneration++;
+        CurrentException = null;
+        Threads.Clear();
         StackFrames.Clear();
         Locals.Clear();
         SelectedFrame = null;
+
+        // Expanded watch children belong to the stop that just ended; their values are stale now.
+        foreach (var watch in Watches)
+        {
+            watch.SetChildrenSource(0, null, null);
+        }
     }
+
+    private Task<Result<IReadOnlyList<DebugVariable>>> LoadVariablesAsync(
+        int variablesReference,
+        DebugVariablePage? page,
+        CancellationToken cancellationToken) =>
+        _coordinator.GetVariablesAsync(variablesReference, page, cancellationToken);
 
     private void NotifyStateProperties()
     {
@@ -553,6 +836,7 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
 
     private void NotifyCollectionProperties()
     {
+        OnPropertyChanged(nameof(HasThreads));
         OnPropertyChanged(nameof(HasStackFrames));
         OnPropertyChanged(nameof(HasLocals));
         OnPropertyChanged(nameof(HasWatches));
@@ -566,5 +850,5 @@ public sealed partial class DebugSessionViewModel(DebugSessionCoordinator coordi
         return string.IsNullOrEmpty(normalized) ? null : normalized;
     }
 
-    private sealed record BreakpointDefinition(int Line, string? Condition);
+    private sealed record BreakpointDefinition(int Line, string? Condition, string? HitCondition = null);
 }
